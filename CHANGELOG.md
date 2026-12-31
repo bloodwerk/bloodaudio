@@ -46,6 +46,6 @@ First release, implemented in native Blood 0.0.28.
 
 ### Notes
 
-- License remains MIT; the brief's proposed Apache-2.0 awaits owner
-  approval.
+- License is MIT (owner decision 2026-12-31); the brief's proposed
+  Apache-2.0 was reviewed and not adopted.
 - Known limitations are listed in README "Limitations (v0.1)".

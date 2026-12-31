@@ -139,20 +139,21 @@ example is implemented and runnable as
 | CLI produces valid WAV and JSON with correct failure status | pass | CLI smoke suite, strict-JSON checks |
 | Nix clean build and tests verified on stated target | pass | nix build, nix flake check (Linux x86_64) |
 | No Python runtime dependency; fixture provenance recorded | pass | manifest.json, dev-only tooling |
-| Benchmarks measured, limitations documented, license approved | partial | benchmarks + limitations done; LICENSE is MIT and in effect; the brief's proposed Apache-2.0 requires owner approval (requested below) |
+| Benchmarks measured, limitations documented, license approved | pass | benchmarks + limitations done; license is MIT, confirmed by owner decision 2026-12-31 (the brief's proposed Apache-2.0 was not adopted) |
 | No unsupported features advertised as implemented | pass | README limitations, roadmap, no placeholder APIs |
 
-All implementation gates are met except the license-approval item, which is
-an owner decision. Release publication has not been performed and needs
-owner authorization.
+All implementation gates are met; the license-approval item was an owner
+decision and is now resolved. Release publication has not been performed
+and remains owner-initiated.
 
-## Owner approval requests (brief section 20)
+## Owner decisions (brief section 20 requests, answered 2026-12-31)
 
-1. License: keep MIT (current) or adopt the brief's proposed Apache-2.0.
-2. Breaking data-model decisions: none were taken beyond the brief's own
-   defaults (interleaved f32, WAV-first, strict functional
-   transformations); the resampler kernel and thresholds are the brief's
-   proposal as implemented and measured. Confirm if any should change.
-3. External runtime dependencies: none were added (the library is
-   std-only and FFI-free). Confirm the zero-dependency policy stays.
-4. Release publication: not performed. Authorize tag/publish if wanted.
+1. License: MIT is kept. The brief's proposed Apache-2.0 was reviewed and
+   not adopted.
+2. Breaking data-model decisions: approved as implemented (interleaved f32,
+   WAV-first, strict functional transformations; resampler kernel and
+   thresholds as proposed and measured).
+3. External runtime dependencies: zero-dependency policy approved (the
+   library stays std-only and FFI-free).
+4. Release publication: the owner committed the tree; tagging/publishing
+   remains owner-initiated and has not been performed.

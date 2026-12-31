@@ -107,9 +107,8 @@ Full signatures, units, ownership, errors and complexity:
 
 ## License
 
-MIT (see `LICENSE`). An Apache-2.0 relicense was proposed by the
-implementation brief and awaits explicit owner approval; the current
-license stays in effect until the owner decides.
+MIT (see `LICENSE`). Owner decision (2026-12-31): MIT is kept; the
+implementation brief's proposed Apache-2.0 was reviewed and not adopted.
 
 ## Contributing
 
