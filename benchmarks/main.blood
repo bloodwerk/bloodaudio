@@ -1,10 +1,8 @@
 namespace bloodaudio.bench
 
-// Benchmark harness (brief section 16): wall time and throughput for PCM
-// conversion, WAV I/O, gain, mixing and resampling on synthetic mono/stereo
-// buffers of 1 s and 60 s at 48 kHz. Peak RSS is read from /proc/self/status
-// (Linux; reported as 0 where unavailable). Build/run in release mode for
-// meaningful numbers: blood run --release bloodaudio.bench.main
+// Repeatable benchmark harness (brief sections 4 and 12). Inputs are synthetic
+// and generated before timing. Each case runs two warmups and twenty measured
+// iterations; timings exclude output validation and reporting.
 
 priv fn now_ns() -> u64 {
     std.perf.now_ns()
@@ -33,34 +31,73 @@ priv fn peak_rss_kib() -> u64 needs { std.sys.Fs } {
     0u64
 }
 
-priv fn report(move name: str, frames: u64, channels: u64, start_ns: u64, end_ns: u64) needs { std.sys.Stdio } {
-    let wall_ns = end_ns - start_ns
-    let wall_ms = wall_ns.to_f64() / 1000000.0f64
-    let samples = frames.to_f64() * channels.to_f64()
-    let throughput = if wall_ns == 0u64 {
-        0.0f64
-    } else {
-        samples / (wall_ns.to_f64() / 1.0e9f64) / 1.0e6f64
+priv fn record_time(move timings: Vec<u64>, iteration: u64, warmups: u64, start_ns: u64, end_ns: u64) -> Vec<u64> {
+    if iteration >= warmups {
+        timings.push(end_ns - start_ns)
     }
+    timings
+}
+
+priv fn mix_inputs(audio: bloodaudio.AudioBuffer) -> Vec<bloodaudio.AudioBuffer> {
+    [audio.clone(), audio.clone()]
+}
+
+priv fn sort_times(move values: Vec<u64>) -> Vec<u64> {
+    let n = values.len()
+    for i in 0..n {
+        for j in 0..(n - i - 1u64) {
+            if values[j] > values[j + 1u64] {
+                let left = values[j]
+                let right = values[j + 1u64]
+                {
+                    let items = values.items.slice_mut(0u64, n)
+                    items[j] = right
+                    items[j + 1u64] = left
+                }
+            }
+        }
+    }
+    values
+}
+
+priv fn report(move name: str, frames: u64, channels: u64, sample_rate: u32, warmups: u64, move timings: Vec<u64>) needs { std.sys.Stdio } {
+    let sorted = sort_times(move timings)
+    let count = sorted.len()
+    let middle = count / 2u64
+    let lower = sorted[middle - 1u64]
+    let upper = sorted[middle]
+    let median_ns = lower + (upper - lower) / 2u64
+    let p95_rank = (count * 95u64 + 99u64) / 100u64
+    let p95_ns = sorted[p95_rank - 1u64]
+    let median_seconds = median_ns.to_f64() / 1.0e9f64
+    let samples_per_second = frames.to_f64() * channels.to_f64() / median_seconds
+    let frames_per_second = frames.to_f64() / median_seconds
+    let audio_x_realtime = frames.to_f64() / sample_rate.to_f64() / median_seconds
     let parts: Vec<str> = [
         "case=", name
         " frames=", std.text.show(frames)
         " channels=", std.text.show(channels)
-        " wall_ms=", std.text.show(wall_ms)
-        " msamples_per_s=", std.text.show(throughput)
+        " warmups=", std.text.show(warmups)
+        " runs=", std.text.show(count)
+        " median_ms=", std.text.show(median_ns.to_f64() / 1.0e6f64)
+        " p95_ms=", std.text.show(p95_ns.to_f64() / 1.0e6f64)
+        " msamples_per_s=", std.text.show(samples_per_second / 1.0e6f64)
+        " mframes_per_s=", std.text.show(frames_per_second / 1.0e6f64)
+        " audio_x_realtime=", std.text.show(audio_x_realtime)
     ]
     std.sys.Stdio.eprintln(std.text.join(parts, ""))
 }
 
 pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
     provide { std.sys.Host } {
-        let lengths: Vec<u64> = [48000u64, 2880000u64]
+        let warmups = 2u64
+        let repetitions = 20u64
+        let total_iterations = warmups + repetitions
+        let lengths: Vec<u64> = [48000u64, 480000u64, 2880000u64]
         for s in 0..lengths.len() {
             let frames = lengths[s]
-
             let stereo_spec = bloodaudio.AudioSpec.new(48000u32, 2u16)?
             let mono_spec = bloodaudio.AudioSpec.new(48000u32, 1u16)?
-
             let stereo_samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
             let mono_samples: Vec<f32> = Vec.with_capacity(frames)
             for n in 0..frames {
@@ -72,40 +109,82 @@ pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
             let stereo = bloodaudio.AudioBuffer.from_interleaved(stereo_spec, move stereo_samples)?
             let mono = bloodaudio.AudioBuffer.from_interleaved(mono_spec, move mono_samples)?
 
-            let t0 = now_ns()
-            let encoded = bloodaudio.pcm.encode_i16(stereo.samples(), bloodaudio.pcm.ClipPolicy.Saturate)?
-            report("pcm_encode_i16", frames, 2u64, t0, now_ns())
+            let encode_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let encoded = bloodaudio.pcm.encode_i16(stereo.samples(), bloodaudio.pcm.ClipPolicy.Saturate)?
+                let end = now_ns()
+                encode_times = record_time(move encode_times, run, warmups, start, end)
+                assert encoded.data.len() == frames * 4u64
+            }
+            report("pcm_encode_i16", frames, 2u64, 48000u32, warmups, move encode_times)
 
-            let t1 = now_ns()
-            let decoded = bloodaudio.pcm.decode_i16(encoded.data.view_of())?
-            report("pcm_decode_i16", frames, 2u64, t1, now_ns())
-            let _ = decoded.len()
+            let encoded_source = bloodaudio.pcm.encode_i16(stereo.samples(), bloodaudio.pcm.ClipPolicy.Saturate)?
+            let decode_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let decoded = bloodaudio.pcm.decode_i16(encoded_source.data.view_of())?
+                let end = now_ns()
+                decode_times = record_time(move decode_times, run, warmups, start, end)
+                assert decoded.len() == frames * 2u64
+            }
+            report("pcm_decode_i16", frames, 2u64, 48000u32, warmups, move decode_times)
 
             {
                 let dir = std.r#test.TempDir.with_prefix("bloodaudio-bench")?
                 defer dir.close_quiet()
                 let path = std.path.join(dir.path(), "bench.wav")
-                let t2 = now_ns()
-                let written = bloodaudio.wav.write(path, stereo, bloodaudio.wav.WriteOptions.new())?
-                report("wav_write_pcm16", frames, 2u64, t2, now_ns())
-                let t3 = now_ns()
-                let read_back = bloodaudio.wav.read(path, bloodaudio.wav.ReadOptions.new())?
-                report("wav_read_pcm16", frames, 2u64, t3, now_ns())
-                let _ = written.frames
-                let _ = read_back.frames()
+                let write_times = Vec.with_capacity(repetitions)
+                for run in 0..total_iterations {
+                    let start = now_ns()
+                    let written = bloodaudio.wav.write(path, stereo, bloodaudio.wav.WriteOptions.new())?
+                    let end = now_ns()
+                    write_times = record_time(move write_times, run, warmups, start, end)
+                    assert written.frames == frames
+                }
+                report("wav_write_pcm16", frames, 2u64, 48000u32, warmups, move write_times)
 
-                let t4 = now_ns()
-                let louder = bloodaudio.gain.apply(stereo, 0.7071067811865476f64)?
-                report("gain_apply", frames, 2u64, t4, now_ns())
-                let t5 = now_ns()
-                let summed = bloodaudio.mix.sum([stereo.clone(), louder])?
-                report("mix_sum_2", frames, 2u64, t5, now_ns())
-                let t6 = now_ns()
-                let half = bloodaudio.resample.resample(mono, 24000u32, bloodaudio.resample.ResampleOptions.new())?
-                report("resample_48k_to_24k", frames, 1u64, t6, now_ns())
-                let _ = summed.frames()
-                let _ = half.frames()
+                let read_times = Vec.with_capacity(repetitions)
+                for run in 0..total_iterations {
+                    let start = now_ns()
+                    let read_back = bloodaudio.wav.read(path, bloodaudio.wav.ReadOptions.new())?
+                    let end = now_ns()
+                    read_times = record_time(move read_times, run, warmups, start, end)
+                    assert read_back.frames() == frames
+                }
+                report("wav_read_pcm16", frames, 2u64, 48000u32, warmups, move read_times)
             }
+
+            let gain_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let louder = bloodaudio.gain.apply(stereo, 0.7071067811865476f64)?
+                let end = now_ns()
+                gain_times = record_time(move gain_times, run, warmups, start, end)
+                assert louder.frames() == frames
+            }
+            report("gain_apply", frames, 2u64, 48000u32, warmups, move gain_times)
+
+            let mix_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let inputs = mix_inputs(stereo)
+                let start = now_ns()
+                let summed = bloodaudio.mix.sum(inputs)?
+                let end = now_ns()
+                mix_times = record_time(move mix_times, run, warmups, start, end)
+                assert summed.frames() == frames
+            }
+            report("mix_sum_2", frames, 2u64, 48000u32, warmups, move mix_times)
+
+            let resample_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let half = bloodaudio.resample.resample(mono, 24000u32, bloodaudio.resample.ResampleOptions.new())?
+                let end = now_ns()
+                resample_times = record_time(move resample_times, run, warmups, start, end)
+                assert half.frames() == frames / 2u64
+            }
+            report("resample_48k_to_24k", frames, 1u64, 48000u32, warmups, move resample_times)
         }
         let rss = peak_rss_kib()
         std.sys.Stdio.eprintln("peak_rss_kib=${rss}")

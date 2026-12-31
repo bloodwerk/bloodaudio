@@ -156,4 +156,63 @@ and remains owner-initiated.
 3. External runtime dependencies: zero-dependency policy approved (the
    library stays std-only and FFI-free).
 4. Release publication: the owner committed the tree; tagging/publishing
+
+
    remains owner-initiated and has not been performed.
+
+## Engineering brief (2) task-0003 M1 handoff
+
+Status: M1 hardening gates passed; awaiting milestone review before M2.
+Date: 2026-12-31. Baseline HEAD: `8d2e659`. Toolchain: Blood 0.0.28
+(`#de7e0ab5`), Linux x86_64, NixOS 26.05 under WSL2, Intel Core Ultra 7 355.
+
+### Scope completed
+
+- Revalidated baseline before edits. The initial suite passed 76/76; the final
+  suite passes 81/81.
+- `docs/toolchain.md` contains the executable Blood capability matrix used for the audit.
+- Fixed incomplete trailing RIFF chunk headers inside the declared extent.
+  Added 1-to-7-byte boundary cases, explicit policy for physical bytes beyond
+  the RIFF extent, and 128 bounded seeded single-byte mutations.
+- Added I24 half-LSB tie vectors and verified WAV validation failures preserve
+  an existing destination while successful writes replace it. Documentation
+  now distinguishes atomic visibility from crash durability. Filesystem failure
+  injection is not available in this toolchain.
+- Checked concat, padding, stereo expansion, fades, crossfade and sample-index
+  arithmetic. Extreme dimensions now return typed errors instead of trapping.
+  CLI smoke coverage now includes paths containing spaces.
+- Added release-version consistency checks, synthetic fixture provenance gate,
+  contributor guidance and security reporting instructions. MIT remains in
+  force and no security contact was invented.
+- Replaced single-shot benchmarking with two warmups and twenty measured runs,
+  reporting median, nearest-rank p95, frame/sample throughput, audio time ratio
+  and peak RSS for 1, 10 and 60 second 48 kHz workloads. See
+  `benchmarks/RESULTS.md` for the actual environment and measurements.
+
+### Validation
+
+The integrated command sequence passed: `blood check`, `blood test` (81/81),
+`blood lint` (0 findings), CLI build and smoke, version check and its two unit
+tests, fixture consistency, downstream consumer, `nix build path:. --no-link`
+and `nix flake check path:.`.
+
+### Limitations and decisions
+
+- The benchmark baseline covers 48 kHz mono/stereo and 1/10/60 seconds. It
+  does not yet cover 44.1/96 kHz or six channels. Timing is virtualized and
+  shared-host evidence, not a guarantee.
+- Atomic write failure injection is unavailable; the test covers pre-write
+  validation failure and successful replacement only.
+- No license, dependency, roadmap, release tag or publication changes were made.
+
+### Changed files
+
+`src/io/wav.blood`, `src/pcm.blood`, `src/mix.blood`, `src/buffer.blood`,
+`src/channels.blood`, `src/core/buffer.blood`, `tests/integration/cli_smoke.sh`,
+`reference/check_versions.py`, `reference/test_check_versions.py`, `flake.nix`,
+`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`,
+`docs/api-reference.md`, `docs/numerical-contracts.md`, `benchmarks/main.blood`
+and `benchmarks/RESULTS.md`.
+
+Next smallest task: propose and implement the radix-2 FFT/IFFT after M1 review.
+The user-provided brief remains unmodified.

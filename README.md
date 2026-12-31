@@ -112,6 +112,8 @@ implementation brief's proposed Apache-2.0 was reviewed and not adopted.
 
 ## Contributing
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor workflow and [SECURITY.md](SECURITY.md) for security reporting.
+
 - Build/test: `blood test`, `blood check`, `blood lint` from the repository
   root; `bash tests/integration/cli_smoke.sh` for the CLI; `nix flake check`
   for the full gate. Invariants, fixture policy and provenance rules are in

@@ -222,8 +222,10 @@ bit depths), `MalformedFile` (structure, alignment, duplicates),
 `TruncatedFile` (bounded extent violations), `ResourceLimit`
 (max_decoded_bytes), `SizeOverflow` (RIFF 32-bit capacity), `IoError`
 (file system), `NonFiniteSample` (float payloads). Full validation rules in
-docs/numerical-contracts.md. Complexity O(bytes); writes are atomic
-(temp file + rename).
+`docs/numerical-contracts.md`. Complexity O(bytes). Writes atomically replace an
+existing path on success (sibling temporary file and rename); validation errors
+occur before touching it. Atomic visibility is not a crash-durability guarantee
+because no fsync contract is exposed.
 
 ## Errors
 

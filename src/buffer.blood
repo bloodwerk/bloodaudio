@@ -38,12 +38,18 @@ pub fn bloodaudio.buffer.concat(buffers: Vec<bloodaudio.AudioBuffer>) -> bloodau
         if !(b.spec() == spec) {
             fail .IncompatibleSpec { detail: "all concatenated buffers must share one spec" }
         }
-        total_frames += b.frames()
+        let next_total = try {
+            total_frames.checked_add(b.frames())?
+        } catch {
+            std.Overflow { .. } => fail .SizeOverflow { detail: "concatenated frame count overflows" }
+        }
+        total_frames = next_total
     }
     let channels = spec.channels().to_u64()
-    let total = total_frames.checked_mul(channels) ?? 0u64
-    if total == 0u64 && total_frames != 0u64 {
-        fail .SizeOverflow { detail: "concatenated sample count overflows" }
+    let total = try {
+        total_frames.checked_mul(channels)?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "concatenated sample count overflows" }
     }
     let out: Vec<f32> = Vec.with_capacity(total)
     for b in buffers {
@@ -59,11 +65,20 @@ pub fn bloodaudio.buffer.concat(buffers: Vec<bloodaudio.AudioBuffer>) -> bloodau
 pub fn bloodaudio.buffer.pad(audio: bloodaudio.AudioBuffer, before_frames: u64, after_frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
     let channels = audio.spec().channels().to_u64()
     let frames = audio.frames()
-    let total_frames = before_frames.checked_add(frames) ?? std.u64.MAX
-    let total_frames2 = total_frames.checked_add(after_frames) ?? std.u64.MAX
-    let total = total_frames2.checked_mul(channels) ?? 0u64
-    if total == 0u64 && total_frames2 != 0u64 {
-        fail .SizeOverflow { detail: "padded sample count overflows" }
+    let total_frames = try {
+        before_frames.checked_add(frames)?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "padded frame count overflows" }
+    }
+    let total_frames2 = try {
+        total_frames.checked_add(after_frames)?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "padded frame count overflows" }
+    }
+    let total = try {
+        total_frames2.checked_mul(channels)?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "padded sample count overflows" }
     }
     let out: Vec<f32> = Vec.with_capacity(total)
     for i in 0..before_frames * channels {
@@ -168,4 +183,18 @@ test "pad adds exact zeros and reverse flips frames" {
     for i in 0..audio.sample_count() {
         assert audio.samples()[i] == samples[i]
     }
+}
+
+
+test "pad rejects overflowing frame count before allocation" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [0.0f32])?
+    let result = try {
+        bloodaudio.buffer.pad(audio, std.u64.MAX, 0u64)?
+        0u64
+    } catch {
+        bloodaudio.AudioError.SizeOverflow { .. } => 1u64
+        e => fail e
+    }
+    assert result == 1u64
 }

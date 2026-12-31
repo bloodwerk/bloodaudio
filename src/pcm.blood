@@ -346,6 +346,14 @@ test "i24 sign extension and endianness" {
     assert m.data[2] == 0x7Fu8
     let negatives = decode_i24([0xFFu8, 0xFFu8, 0xFFu8])?
     assert negatives[0] == -1.0f32 / 8388608.0f32
+    let ties: Vec<f32> = [1.5f32 / 8388608.0f32, -1.5f32 / 8388608.0f32]
+    let tie_bytes = encode_i24(ties.view_of(), ClipPolicy.Saturate)?
+    assert tie_bytes.data[0] == 0x02u8
+    assert tie_bytes.data[1] == 0x00u8
+    assert tie_bytes.data[2] == 0x00u8
+    assert tie_bytes.data[3] == 0xFEu8
+    assert tie_bytes.data[4] == 0xFFu8
+    assert tie_bytes.data[5] == 0xFFu8
 }
 
 test "i32 levels and endianness" {

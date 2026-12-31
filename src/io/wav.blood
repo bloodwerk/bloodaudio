@@ -6,6 +6,8 @@ namespace bloodaudio.wav
 // tag 3 IEEE float (32/64 bits). Arbitrary legal chunk order is supported by
 // locating fmt and data anywhere; unknown chunks are skipped and odd-size
 // chunk padding is honored. Duplicate fmt or data chunks are rejected
+// Incomplete chunk headers inside the RIFF extent are malformed; physical
+// bytes after that declared extent are ignored
 // (documented MVP policy). RIFX (big-endian), RF64 and extensible
 // (tag 0xFFFE) and compressed formats are rejected explicitly with
 // UnsupportedFormat. Parsing is bounded and offset-checked; the reader
@@ -108,6 +110,10 @@ pub fn bloodaudio.wav.decode(data: [u8], options: ReadOptions) -> bloodaudio.Aud
             fail .TruncatedFile { at: extent_end, need: next }
         }
         pos = next
+    }
+
+    if pos != extent_end {
+        fail .MalformedFile { detail: "incomplete trailing chunk header", at: pos }
     }
 
     if !fmt_seen {
@@ -441,6 +447,57 @@ test "extended fmt is accepted" {
     assert b.samples()[0] == 0.5f32
 }
 
+test "incomplete chunk headers inside RIFF are rejected" {
+    for size in 1u64..8u64 {
+        let incomplete = Vec.with_capacity(size)
+        for i in 0u64..size {
+            incomplete.push(0xAAu8)
+        }
+        let file = t_riff([
+            t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 2u16, 16u16)),
+            t_chunk("data", [0x00u8, 0x40u8]),
+            incomplete
+        ])
+        assert t_is_malformed(file)?
+    }
+}
+
+test "bytes beyond the declared RIFF extent are ignored" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let input = bloodaudio.AudioBuffer.from_interleaved(spec, [0.5f32])?
+    let bytes = bloodaudio.wav.encode(input, bloodaudio.wav.WriteOptions.new())?
+    bytes.push(0xAAu8)
+    let decoded = bloodaudio.wav.decode(bytes.view_of(), ReadOptions.new())?
+    assert decoded.frames() == 1u64
+    assert decoded.sample(0u64, 0u64)? == 0.5f32
+}
+
+test "seeded bounded WAV byte mutations return or fail typed" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let input = bloodaudio.AudioBuffer.from_interleaved(spec, [0.25f32, -0.5f32, 0.75f32, -1.0f32])?
+    let original = bloodaudio.wav.encode(input, bloodaudio.wav.WriteOptions.new())?
+    let seed = 0x5EEDu32
+    for trial in 0u64..128u64 {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let at = seed.to_u64() % original.len()
+        let mask = (seed >> 24).to_u8() | 1u8
+        let mutated = original.clone()
+        {
+            let items = mutated.items.slice_mut(0u64, mutated.len())
+            items[at] = items[at] ^ mask
+        }
+        let frames = try {
+            bloodaudio.wav.decode(mutated.view_of(), ReadOptions.new())?.frames()
+        } catch {
+            e => {
+                assert e.message().len() > 0u64
+                0u64
+            }
+        }
+        assert frames <= original.len()
+    }
+}
+
 test "truncated corpus is rejected safely" {
     let fmt = t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 2u16, 16u16))
     let short_header: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8]
@@ -602,6 +659,36 @@ test "write reports saturation and reads back atomically" {
         assert back.frames() == 2u64
         assert back.samples()[0] == 32767.0f32 / 32768.0f32
         assert back.samples()[3] == 0.0f32
+    }
+}
+
+test "validation failure preserves destination and successful write replaces it" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("bloodaudio-wav-preserve")?
+        defer d.close_quiet()
+        let path = std.path.join(d.path(), "tone.wav")
+        let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+        let old = bloodaudio.AudioBuffer.from_interleaved(spec, [0.25f32])?
+        let _ = bloodaudio.wav.write(path, old, WriteOptions.new())?
+
+        let invalid = bloodaudio.AudioBuffer.from_interleaved(spec, [1.5f32])?
+        let rejected = try {
+            bloodaudio.wav.write(path, invalid, WriteOptions { format: bloodaudio.SampleFormat.I16, clip: bloodaudio.pcm.ClipPolicy.Reject })?
+            0u64
+        } catch {
+            bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+            e => fail e
+        }
+        assert rejected == 1u64
+        let preserved = bloodaudio.wav.read(path, ReadOptions.new())?
+        assert preserved.frames() == 1u64
+        assert preserved.sample(0u64, 0u64)? == 0.25f32
+
+        let replacement = bloodaudio.AudioBuffer.from_interleaved(spec, [-0.5f32])?
+        let report = bloodaudio.wav.write(path, replacement, WriteOptions.new())?
+        assert report.frames == 1u64
+        let after = bloodaudio.wav.read(path, ReadOptions.new())?
+        assert after.sample(0u64, 0u64)? == -0.5f32
     }
 }
 

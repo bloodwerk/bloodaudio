@@ -92,6 +92,14 @@ check_empty "unsupported waveform keeps stdout clean" out
 check "generate invalid frequency" 1 $?
 check_contains "invalid frequency message" "frequency" err
 
+mkdir -p "path with spaces"
+"$BIN" generate sine --frequency 440 --duration 0.01 --sample-rate 8000 --output "path with spaces/tone.wav" >out 2>err
+check "path with spaces generate" 0 $?
+check_empty "path with spaces keeps stderr clean" err
+"$BIN" info "path with spaces/tone.wav" --json >out 2>err
+check "path with spaces info" 0 $?
+check_json "path with spaces JSON" out
+
 echo "== info =="
 "$BIN" info tone.wav --json >out 2>err; check "info --json" 0 $?
 check_json "info json" out

@@ -43,7 +43,12 @@ pub fn bloodaudio.channels.mono_to_stereo(audio: bloodaudio.AudioBuffer) -> bloo
         fail .IncompatibleSpec { detail: "mono_to_stereo requires a mono input" }
     }
     let frames = audio.frames()
-    let out: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let sample_count = try {
+        frames.checked_mul(2u64)?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "stereo sample count overflows" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(sample_count)
     for f in 0..frames {
         let x = audio.samples()[f]
         out.push(x)

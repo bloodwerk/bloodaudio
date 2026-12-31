@@ -84,7 +84,7 @@ pub fn bloodaudio.AudioBuffer.sample(a: AudioBuffer, frame: u64, channel: u64) -
     }
     let frames = a.frames()
     if frame >= frames {
-        fail .InvalidRange { start: frame, end: frame + 1u64, frames }
+        fail .InvalidRange { start: frame, end: frame.checked_add(1u64) ?? frame, frames }
     }
     a.samples[frame * channels + channel]
 }
@@ -158,6 +158,14 @@ test "zeros and empty buffers" {
         e => fail e
     }
     assert chan_oob == 7u64
+    let max_frame = try {
+        z.sample(std.u64.MAX, 0u64)?
+        0u64
+    } catch {
+        AudioError.InvalidRange { end, .. } => end
+        e => fail e
+    }
+    assert max_frame == std.u64.MAX
 }
 
 test "frame range bounds" {

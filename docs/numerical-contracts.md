@@ -127,18 +127,28 @@ downmix, peak) were verified equal against AudioSig commit 5282c378.
   reading, and decoded sample storage is checked before allocation.
 - Chunk order is arbitrary (fmt and data are located anywhere), unknown
   chunks are skipped, odd-size chunk padding is honored. Duplicate fmt or
-  data chunks are rejected (documented MVP policy).
+  data chunks are rejected (documented MVP policy). Incomplete chunk headers
+  inside the declared RIFF extent are malformed; bytes after it are ignored.
 - fmt validation: minimum 16 bytes (extensions for tags 1/3 accepted and
   ignored), block_align must equal channels * bytes/sample, byte_rate must
   equal rate * block_align, data size must be divisible by block align.
 - Float writes include a `fact` chunk with the frame count. Odd data
   payloads are padded to an even size with one zero byte counted in the
   RIFF size.
-- Writes are atomic: all validation completes first, then
-  `std.sys.Fs.write_atomic` replaces the output via sibling temp file plus
-  rename; a crash mid-write cannot leave a partial output file and cannot
-  destroy a previous version of the file.
+- Writes are atomic: all validation completes before the output is touched, then
+  a sibling temporary file and rename replace an existing destination. A
+  validation failure leaves the prior destination untouched. This describes
+  atomic visibility, not crash durability; the standard library exposes no
+  fsync contract.
 - WriteReport reports frames written and the integer saturation count.
+
+## Size and overflow behavior
+
+- Concatenation, padding, stereo expansion and crossfade check frame and sample
+  counts before allocation and return `SizeOverflow` on unrepresentable
+  dimensions. `fade_edges` returns `InvalidParameter` for overlap or sum
+  overflow. Out-of-range sample indices, including `u64::MAX`, return
+  `InvalidRange` rather than trapping.
 
 ## Test tolerances
 

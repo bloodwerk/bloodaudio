@@ -92,7 +92,12 @@ pub fn bloodaudio.mix.fade_out(audio: bloodaudio.AudioBuffer, frames: u64) -> bl
 /// Applies both fades. The fades may not overlap in v0.1: the combined
 /// lengths must fit inside the buffer.
 pub fn bloodaudio.mix.fade_edges(audio: bloodaudio.AudioBuffer, in_frames: u64, out_frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
-    if in_frames + out_frames > audio.frames() {
+    let total_frames = try {
+        in_frames.checked_add(out_frames)?
+    } catch {
+        std.Overflow { .. } => fail .InvalidParameter { name: "fades", detail: "combined fade lengths overflow" }
+    }
+    if total_frames > audio.frames() {
         fail .InvalidParameter { name: "fades", detail: "combined fade lengths overlap" }
     }
     bloodaudio.mix.fade_out(bloodaudio.mix.fade_in(audio, in_frames)?, out_frames)?
@@ -112,8 +117,18 @@ pub fn bloodaudio.mix.crossfade(left: bloodaudio.AudioBuffer, right: bloodaudio.
     }
     let spec = left.spec()
     let channels = spec.channels().to_u64()
-    let out_frames = left.frames() + right.frames() - overlap_frames
-    let out: Vec<f32> = Vec.with_capacity(out_frames * channels)
+    let joined_frames = try {
+        left.frames().checked_add(right.frames())?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "crossfade frame count overflows" }
+    }
+    let out_frames = joined_frames - overlap_frames
+    let sample_count = try {
+        out_frames.checked_mul(channels)?
+    } catch {
+        std.Overflow { .. } => fail .SizeOverflow { detail: "crossfade sample count overflows" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(sample_count)
 
     for f in 0..left.frames() - overlap_frames {
         for c in 0..channels {
@@ -229,6 +244,14 @@ test "fade_edges rejects overlapping fades" {
         e => fail e
     }
     assert overlapping == 1u64
+    let overflow = try {
+        bloodaudio.mix.fade_edges(audio, std.u64.MAX, 1u64)?
+        0u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert overflow == 1u64
 }
 
 test "crossfade length, weights and bounds" {

@@ -72,6 +72,18 @@
           # `blood test` (native tests) before building the CLI.
           package = self.packages.${system}.default;
 
+
+          # Release metadata and fixture provenance consistency.
+          version-consistency = pkgs.runCommand "bloodaudio-version-consistency" {
+            nativeBuildInputs = [ pkgs.python3 ];
+          } ''
+            python3 ${./.}/reference/check_versions.py
+            cd ${./.}
+            python3 -m unittest reference.test_check_versions
+            python3 reference/generate_fixtures.py --check
+            touch $out
+          '';
+
           # CLI contract tests execute the built binary end to end.
           cli-smoke =
             pkgs.runCommand "bloodaudio-cli-smoke"

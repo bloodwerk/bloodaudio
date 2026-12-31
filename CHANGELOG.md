@@ -4,6 +4,18 @@ All notable implemented changes to this project are recorded here. This
 file lists actual implemented work only; planned work lives in
 `docs/roadmap.md`.
 
+## Unreleased
+
+### Fixed
+
+- Reject incomplete trailing chunk headers inside the declared RIFF/WAVE extent.
+- Return typed size/range errors for extreme operation dimensions instead of trapping.
+
+### Developer tooling
+
+- Check release-version consistency and document contribution and security-reporting workflows.
+- Measure release-mode benchmarks with warmups, median/p95, throughput and 1/10/60-second workloads.
+
 ## 0.1.0 - 2026-12-31
 
 First release, implemented in native Blood 0.0.28.
