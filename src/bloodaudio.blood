@@ -5,6 +5,7 @@ namespace bloodaudio
 // in this namespace; module namespaces carry the operations:
 // bloodaudio.pcm, bloodaudio.signal, bloodaudio.buffer, bloodaudio.channels,
 // bloodaudio.gain, bloodaudio.analysis, bloodaudio.resample, bloodaudio.mix,
+// bloodaudio.fft, bloodaudio.window, bloodaudio.stft, bloodaudio.spectral,
 // bloodaudio.wav. There are no import statements in Blood: consumers use
 // these full dotted paths.
 

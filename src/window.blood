@@ -1,0 +1,175 @@
+namespace bloodaudio.window
+
+@derive(Copy, Eq)
+pub enum WindowKind {
+    Rectangular
+    Hann
+    Hamming
+    Blackman
+}
+
+@derive(Copy, Eq)
+pub enum WindowMode {
+    Symmetric
+    Periodic
+}
+
+/// Validated window coefficients and their normalization metrics.
+pub struct Window {
+    priv coefficients: Vec<f32>
+    priv coherent_gain: f64
+    priv energy_gain: f64
+    priv energy_sum: f64
+}
+
+/// Builds a symmetric (denominator N-1) or periodic (denominator N) window.
+pub fn Window.new(length: u64, kind: WindowKind, mode: WindowMode) -> Window fails { bloodaudio.AudioError } {
+    if length == 0u64 {
+        fail .InvalidParameter { name: "length", detail: "window length must be positive" }
+    }
+    if length > 1048576u64 {
+        fail .ResourceLimit { detail: "window length exceeds 1,048,576 samples" }
+    }
+    let coefficients: Vec<f32> = Vec.with_capacity(length)
+    let sum = 0.0f64
+    let sum_squares = 0.0f64
+    let denominator = if mode == WindowMode.Symmetric { length - 1u64 } else { length }
+    for i in 0..length {
+        let coefficient = if length == 1u64 {
+            1.0f64
+        } else {
+            let phase = 2.0f64 * std.f64.PI * i.to_f64() / denominator.to_f64()
+            match kind {
+                WindowKind.Rectangular => 1.0f64
+                WindowKind.Hann => 0.5f64 - 0.5f64 * phase.cos()
+                WindowKind.Hamming => 0.54f64 - 0.46f64 * phase.cos()
+                WindowKind.Blackman => 0.42f64 - 0.5f64 * phase.cos() + 0.08f64 * (2.0f64 * phase).cos()
+            }
+        }
+        let stored = coefficient.to_f32()
+        coefficients.push(stored)
+        sum += stored.to_f64()
+        sum_squares += stored.to_f64() * stored.to_f64()
+    }
+    Window {
+        coefficients,
+        coherent_gain: sum / length.to_f64(),
+        energy_gain: sum_squares / length.to_f64(),
+        energy_sum: sum_squares,
+    }
+}
+
+pub fn Window.length(window: Window) -> u64 {
+    window.coefficients.len()
+}
+
+pub fn Window.coefficients(window: Window) -> [f32] {
+    window.coefficients.view_of()
+}
+
+/// Coherent gain is sum(coefficients)/N.
+pub fn Window.coherent_gain(window: Window) -> f64 {
+    window.coherent_gain
+}
+
+/// Energy gain is sum(coefficients^2)/N.
+pub fn Window.energy_gain(window: Window) -> f64 {
+    window.energy_gain
+}
+
+/// Sum of squared coefficients, used by periodogram PSD normalization.
+pub fn Window.energy_sum(window: Window) -> f64 {
+    window.energy_sum
+}
+
+/// Equivalent noise bandwidth in bins: sum(w^2) / sum(w)^2 * N.
+pub fn Window.enbw_bins(window: Window) -> f64 fails { bloodaudio.AudioError } {
+    if window.coherent_gain == 0.0f64 {
+        fail .InvalidParameter { name: "window", detail: "ENBW is undefined for zero coherent gain" }
+    }
+    window.energy_gain / (window.coherent_gain * window.coherent_gain)
+}
+
+/// Applies one coefficient per frame to every channel without changing shape.
+pub fn apply(audio: bloodaudio.AudioBuffer, window: Window) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if window.length() != audio.frames() {
+        fail .InvalidParameter { name: "window", detail: "length must equal the audio frame count" }
+    }
+    let channels = audio.spec().channels().to_u64()
+    let output: Vec<f32> = Vec.with_capacity(audio.sample_count())
+    for frame in 0..audio.frames() {
+        let coefficient = window.coefficients[frame].to_f64()
+        for channel in 0..channels {
+            let index = frame * channels + channel
+            let value = audio.samples()[index].to_f64() * coefficient
+            if !value.is_finite() || value.abs() > std.f32.MAX.to_f64() {
+                fail .NonFiniteSample { at: index }
+            }
+            output.push(value.to_f32())
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move output)?
+}
+
+test "window formulas and symmetric versus periodic conventions" {
+    let rectangular = Window.new(4u64, WindowKind.Rectangular, WindowMode.Symmetric)?
+    for i in 0..4u64 { assert rectangular.coefficients()[i] == 1.0f32 }
+
+    let symmetric = Window.new(5u64, WindowKind.Hann, WindowMode.Symmetric)?
+    assert symmetric.coefficients()[0].abs() < 0.000001f32
+    assert (symmetric.coefficients()[1] - 0.5f32).abs() < 0.000001f32
+    assert symmetric.coefficients()[2] == 1.0f32
+    assert (symmetric.coefficients()[3] - symmetric.coefficients()[1]).abs() < 0.000001f32
+    assert symmetric.coefficients()[4].abs() < 0.000001f32
+
+    let periodic = Window.new(4u64, WindowKind.Hann, WindowMode.Periodic)?
+    assert periodic.coefficients()[0] == 0.0f32
+    assert (periodic.coefficients()[1] - 0.5f32).abs() < 0.000001f32
+    assert periodic.coefficients()[2] == 1.0f32
+    assert (periodic.coefficients()[3] - 0.5f32).abs() < 0.000001f32
+
+    let hamming = Window.new(3u64, WindowKind.Hamming, WindowMode.Symmetric)?
+    assert (hamming.coefficients()[0] - 0.08f32).abs() < 0.000001f32
+    assert hamming.coefficients()[1] == 1.0f32
+    let blackman = Window.new(5u64, WindowKind.Blackman, WindowMode.Symmetric)?
+    assert blackman.coefficients()[2] == 1.0f32
+    assert blackman.coefficients()[0].abs() < 0.000001f32
+}
+
+test "window gains, ENBW, length one and zero length policy" {
+    let rect = Window.new(4u64, WindowKind.Rectangular, WindowMode.Periodic)?
+    assert rect.coherent_gain() == 1.0f64
+    assert rect.energy_gain() == 1.0f64
+    assert rect.enbw_bins()? == 1.0f64
+    let hann = Window.new(4u64, WindowKind.Hann, WindowMode.Periodic)?
+    assert (hann.coherent_gain() - 0.5f64).abs() < 0.000001f64
+    assert (hann.energy_gain() - 0.375f64).abs() < 0.000001f64
+    assert (hann.enbw_bins()? - 1.5f64).abs() < 0.000001f64
+    let one = Window.new(1u64, WindowKind.Blackman, WindowMode.Symmetric)?
+    assert one.coefficients()[0] == 1.0f32
+
+    let zero = try { Window.new(0u64, WindowKind.Hann, WindowMode.Symmetric)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    let no_gain = Window.new(2u64, WindowKind.Hann, WindowMode.Symmetric)?
+    let enbw_error = try { no_gain.enbw_bins()?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    assert zero == 1u64
+    assert enbw_error == 2u64
+}
+
+test "window application preserves interleaved channel separation and length" {
+    let spec = bloodaudio.AudioSpec.new(48000u32, 2u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 10.0f32, 1.0f32, 10.0f32, 1.0f32, 10.0f32, 1.0f32, 10.0f32])?
+    let window = Window.new(4u64, WindowKind.Hann, WindowMode.Periodic)?
+    let output = apply(audio, window)?
+    assert output.frames() == audio.frames()
+    assert output.spec().channels() == 2u16
+    assert output.samples()[0] == 0.0f32
+    assert output.samples()[1] == 0.0f32
+    assert (output.samples()[2] - 0.5f32).abs() < 0.000001f32
+    assert (output.samples()[3] - 5.0f32).abs() < 0.000001f32
+}

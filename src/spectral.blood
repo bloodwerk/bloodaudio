@@ -1,0 +1,283 @@
+namespace bloodaudio.spectral
+
+priv fn is_power_of_two(length: u64) -> bool {
+    if length == 0u64 { return false }
+    let value = length
+    while value > 1u64 {
+        if value % 2u64 != 0u64 { return false }
+        value /= 2u64
+    }
+    true
+}
+
+priv fn validate_fft_size(fft_size: u64) fails { bloodaudio.AudioError } {
+    if !is_power_of_two(fft_size) {
+        fail .InvalidParameter { name: "fft_size", detail: "must be a positive power of two" }
+    }
+    if fft_size > 1048576u64 {
+        fail .ResourceLimit { detail: "FFT size exceeds 1,048,576 samples" }
+    }
+}
+
+priv fn validate_spectrum(spectrum: [bloodaudio.fft.Complex32]) fails { bloodaudio.AudioError } {
+    for i in 0..spectrum.len() {
+        if !spectrum[i].re.is_finite() || !spectrum[i].im.is_finite() {
+            fail .NonFiniteSample { at: i }
+        }
+    }
+}
+
+priv fn validate_bins(values: [f64]) fails { bloodaudio.AudioError } {
+    for i in 0..values.len() {
+        if !values[i].is_finite() || values[i] < 0.0f64 {
+            fail .InvalidParameter { name: "values", detail: "must be finite and nonnegative" }
+        }
+    }
+}
+
+priv fn expected_bin_count(fft_size: u64) -> u64 fails { bloodaudio.AudioError } {
+    validate_fft_size(fft_size)?
+    fft_size / 2u64 + 1u64
+}
+
+/// Magnitudes |X[k]|, without one-sided doubling or window compensation.
+pub fn magnitude(spectrum: [bloodaudio.fft.Complex32]) -> Vec<f64> fails { bloodaudio.AudioError } {
+    validate_spectrum(spectrum)?
+    let values: Vec<f64> = Vec.with_capacity(spectrum.len())
+    for i in 0..spectrum.len() {
+        let re = spectrum[i].re.to_f64()
+        let im = spectrum[i].im.to_f64()
+        values.push((re * re + im * im).sqrt())
+    }
+    values
+}
+
+/// Power |X[k]|^2, without one-sided doubling or window compensation.
+pub fn power(spectrum: [bloodaudio.fft.Complex32]) -> Vec<f64> fails { bloodaudio.AudioError } {
+    validate_spectrum(spectrum)?
+    let values: Vec<f64> = Vec.with_capacity(spectrum.len())
+    for i in 0..spectrum.len() {
+        let re = spectrum[i].re.to_f64()
+        let im = spectrum[i].im.to_f64()
+        values.push(re * re + im * im)
+    }
+    values
+}
+
+/// Phase in radians, in [-pi, pi]. atan2(0, 0) is defined as zero here.
+pub fn phase(spectrum: [bloodaudio.fft.Complex32]) -> Vec<f64> fails { bloodaudio.AudioError } {
+    validate_spectrum(spectrum)?
+    let values: Vec<f64> = Vec.with_capacity(spectrum.len())
+    for i in 0..spectrum.len() {
+        values.push(std.f64.atan2(spectrum[i].im.to_f64(), spectrum[i].re.to_f64()))
+    }
+    values
+}
+
+/// Doubles interior one-sided magnitudes; DC and even-N Nyquist are unchanged.
+pub fn one_sided_magnitude(values: [f64], fft_size: u64) -> Vec<f64> fails { bloodaudio.AudioError } {
+    let bins = expected_bin_count(fft_size)?
+    if values.len() != bins {
+        fail .InvalidParameter { name: "values", detail: "length must equal fft_size/2+1" }
+    }
+    validate_bins(values)?
+    let output: Vec<f64> = Vec.with_capacity(bins)
+    for bin in 0..bins {
+        let boundary = bin == 0u64 || (fft_size > 1u64 && bin == fft_size / 2u64)
+        let value = if boundary { values[bin] } else { values[bin] * 2.0f64 }
+        if !value.is_finite() { fail .NonFiniteSample { at: bin } }
+        output.push(value)
+    }
+    output
+}
+
+/// One-sided peak amplitude with coherent-gain correction for a bin-centered tone.
+pub fn one_sided_amplitude(spectrum: [bloodaudio.fft.Complex32], fft_size: u64, window: bloodaudio.window.Window) -> Vec<f64> fails { bloodaudio.AudioError } {
+    let bins = expected_bin_count(fft_size)?
+    if spectrum.len() != bins {
+        fail .InvalidParameter { name: "spectrum", detail: "length must equal fft_size/2+1" }
+    }
+    if window.length() > fft_size {
+        fail .InvalidParameter { name: "window", detail: "length must not exceed fft_size" }
+    }
+    let coherent_sum = window.length().to_f64() * window.coherent_gain()
+    if coherent_sum == 0.0f64 {
+        fail .InvalidParameter { name: "window", detail: "amplitude compensation requires nonzero coherent gain" }
+    }
+    validate_spectrum(spectrum)?
+    let output: Vec<f64> = Vec.with_capacity(bins)
+    for bin in 0..bins {
+        let re = spectrum[bin].re.to_f64()
+        let im = spectrum[bin].im.to_f64()
+        let boundary = bin == 0u64 || (fft_size > 1u64 && bin == fft_size / 2u64)
+        let factor = if boundary { 1.0f64 } else { 2.0f64 }
+        output.push(factor * (re * re + im * im).sqrt() / coherent_sum)
+    }
+    output
+}
+
+/// Doubles interior one-sided powers; DC and even-N Nyquist are unchanged.
+pub fn one_sided_power(values: [f64], fft_size: u64) -> Vec<f64> fails { bloodaudio.AudioError } {
+    let bins = expected_bin_count(fft_size)?
+    if values.len() != bins {
+        fail .InvalidParameter { name: "values", detail: "length must equal fft_size/2+1" }
+    }
+    validate_bins(values)?
+    let output: Vec<f64> = Vec.with_capacity(bins)
+    for bin in 0..bins {
+        let boundary = bin == 0u64 || (fft_size > 1u64 && bin == fft_size / 2u64)
+        let value = if boundary { values[bin] } else { values[bin] * 2.0f64 }
+        if !value.is_finite() { fail .NonFiniteSample { at: bin } }
+        output.push(value)
+    }
+    output
+}
+
+/// Converts nonnegative amplitudes to dB relative to an explicit amplitude reference.
+pub fn amplitude_db(values: [f64], reference: f64, floor_db: f64) -> Vec<f64> fails { bloodaudio.AudioError } {
+    if !reference.is_finite() || reference <= 0.0f64 {
+        fail .InvalidParameter { name: "reference", detail: "must be finite and positive" }
+    }
+    if !floor_db.is_finite() {
+        fail .InvalidParameter { name: "floor_db", detail: "must be finite" }
+    }
+    validate_bins(values)?
+    let output: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        let db = if values[i] == 0.0f64 { floor_db } else { 20.0f64 * (values[i].log10() - reference.log10()) }
+        output.push(if db < floor_db { floor_db } else { db })
+    }
+    output
+}
+
+/// Converts nonnegative powers to dB relative to an explicit power reference.
+pub fn power_db(values: [f64], reference: f64, floor_db: f64) -> Vec<f64> fails { bloodaudio.AudioError } {
+    if !reference.is_finite() || reference <= 0.0f64 {
+        fail .InvalidParameter { name: "reference", detail: "must be finite and positive" }
+    }
+    if !floor_db.is_finite() {
+        fail .InvalidParameter { name: "floor_db", detail: "must be finite" }
+    }
+    validate_bins(values)?
+    let output: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        let db = if values[i] == 0.0f64 { floor_db } else { 10.0f64 * (values[i].log10() - reference.log10()) }
+        output.push(if db < floor_db { floor_db } else { db })
+    }
+    output
+}
+
+/// One-sided periodogram PSD in input-units^2/Hz.
+pub fn power_spectral_density(spectrum: [bloodaudio.fft.Complex32], fft_size: u64, sample_rate: u32, window: bloodaudio.window.Window) -> Vec<f64> fails { bloodaudio.AudioError } {
+    let bins = expected_bin_count(fft_size)?
+    if spectrum.len() != bins {
+        fail .InvalidParameter { name: "spectrum", detail: "length must equal fft_size/2+1" }
+    }
+    if sample_rate == 0u32 { fail .InvalidSampleRate { rate: 0u64 } }
+    if window.length() > fft_size {
+        fail .InvalidParameter { name: "window", detail: "length must not exceed fft_size" }
+    }
+    let energy = window.energy_sum()
+    if energy == 0.0f64 {
+        fail .InvalidParameter { name: "window", detail: "power spectral density requires nonzero window energy" }
+    }
+    validate_spectrum(spectrum)?
+    let scale = sample_rate.to_f64() * energy
+    let output: Vec<f64> = Vec.with_capacity(bins)
+    for bin in 0..bins {
+        let re = spectrum[bin].re.to_f64()
+        let im = spectrum[bin].im.to_f64()
+        let one_sided = if bin == 0u64 || (fft_size > 1u64 && bin == fft_size / 2u64) { 1.0f64 } else { 2.0f64 }
+        let value = one_sided * (re * re + im * im) / scale
+        if !value.is_finite() { fail .NonFiniteSample { at: bin } }
+        output.push(value)
+    }
+    output
+}
+
+test "spectrum magnitude, power and phase" {
+    let values: Vec<bloodaudio.fft.Complex32> = [
+        bloodaudio.fft.Complex32 { re: 3.0f32, im: 4.0f32 },
+        bloodaudio.fft.Complex32 { re: -1.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 0.0f32, im: 0.0f32 },
+    ]
+    let magnitudes = magnitude(values.view_of())?
+    let powers = power(values.view_of())?
+    let phases = phase(values.view_of())?
+    assert magnitudes[0] == 5.0f64
+    assert magnitudes[1] == 1.0f64
+    assert magnitudes[2] == 0.0f64
+    assert powers[0] == 25.0f64
+    assert powers[1] == 1.0f64
+    assert phases[0] > 0.92f64 && phases[0] < 0.94f64
+    assert (phases[1].abs() - std.f64.PI).abs() < 0.000001f64
+    assert phases[2] == 0.0f64
+}
+
+test "one-sided scaling preserves DC and Nyquist and dB uses references and floor" {
+    let magnitudes: Vec<f64> = [1.0f64, 2.0f64, 3.0f64]
+    let powers: Vec<f64> = [1.0f64, 2.0f64, 3.0f64]
+    let scaled_magnitude = one_sided_magnitude(magnitudes.view_of(), 4u64)?
+    let scaled_power = one_sided_power(powers.view_of(), 4u64)?
+    assert scaled_magnitude[0] == 1.0f64
+    assert scaled_magnitude[1] == 4.0f64
+    assert scaled_magnitude[2] == 3.0f64
+    assert scaled_power[1] == 4.0f64
+
+    let tone_bins: Vec<bloodaudio.fft.Complex32> = [
+        bloodaudio.fft.Complex32 { re: 2.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 1.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 2.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 0.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 4.0f32, im: 0.0f32 },
+    ]
+    let window = bloodaudio.window.Window.new(8u64, bloodaudio.window.WindowKind.Rectangular, bloodaudio.window.WindowMode.Periodic)?
+    let amplitudes = one_sided_amplitude(tone_bins.view_of(), 8u64, window)?
+    assert amplitudes[0] == 0.25f64
+    assert amplitudes[1] == 0.25f64
+    assert amplitudes[2] == 0.5f64
+    assert amplitudes[4] == 0.5f64
+
+    let amps: Vec<f64> = [1.0f64, 0.1f64, 0.0f64]
+    let amplitude_levels = amplitude_db(amps.view_of(), 1.0f64, -40.0f64)?
+    assert amplitude_levels[0] == 0.0f64
+    assert (amplitude_levels[1] + 20.0f64).abs() < 0.000001f64
+    assert amplitude_levels[2] == -40.0f64
+    let powers_in_db: Vec<f64> = [1.0f64, 0.01f64, 0.0f64]
+    let power_levels = power_db(powers_in_db.view_of(), 1.0f64, -40.0f64)?
+    assert power_levels[0] == 0.0f64
+    assert (power_levels[1] + 20.0f64).abs() < 0.000001f64
+    assert power_levels[2] == -40.0f64
+}
+
+test "periodogram PSD uses window energy and does not double boundary bins" {
+    let impulse: Vec<bloodaudio.fft.Complex32> = [
+        bloodaudio.fft.Complex32 { re: 1.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 1.0f32, im: 0.0f32 },
+        bloodaudio.fft.Complex32 { re: 1.0f32, im: 0.0f32 },
+    ]
+    let window = bloodaudio.window.Window.new(4u64, bloodaudio.window.WindowKind.Rectangular, bloodaudio.window.WindowMode.Periodic)?
+    let density = power_spectral_density(impulse.view_of(), 4u64, 8000u32, window)?
+    assert density.len() == 3u64
+    assert (density[0] - 0.00003125f64).abs() < 0.000000001f64
+    assert (density[1] - 0.0000625f64).abs() < 0.000000001f64
+    assert (density[2] - 0.00003125f64).abs() < 0.000000001f64
+}
+
+test "spectral arguments reject invalid sizes, negatives and zero references" {
+    let bad_size = try { one_sided_magnitude([1.0f64], 3u64)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    let negative = try { amplitude_db([-1.0f64], 1.0f64, -100.0f64)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    let zero_reference = try { power_db([1.0f64], 0.0f64, -100.0f64)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 3u64
+        e => fail e
+    }
+    assert bad_size == 1u64
+    assert negative == 2u64
+    assert zero_reference == 3u64
+}

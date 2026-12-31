@@ -6,6 +6,13 @@ file lists actual implemented work only; planned work lives in
 
 ## Unreleased
 
+### Added
+
+- Add radix-2 complex and real FFT/IFFT with reusable twiddle plans, checked
+  lengths, and numerical oracle coverage.
+- Add symmetric and periodic windows, STFT/ISTFT weighted overlap-add,
+  one-sided amplitude and power spectra, explicit dB conversion, and PSD.
+
 ### Fixed
 
 - Reject incomplete trailing chunk headers inside the declared RIFF/WAVE extent.

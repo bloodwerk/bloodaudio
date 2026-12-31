@@ -88,6 +88,58 @@ priv fn report(move name: str, frames: u64, channels: u64, sample_rate: u32, war
     std.sys.Stdio.eprintln(std.text.join(parts, ""))
 }
 
+priv fn report_fft(move name: str, length: u64, warmups: u64, move timings: Vec<u64>) needs { std.sys.Stdio } {
+    let sorted = sort_times(move timings)
+    let count = sorted.len()
+    let middle = count / 2u64
+    let lower = sorted[middle - 1u64]
+    let upper = sorted[middle]
+    let median_ns = lower + (upper - lower) / 2u64
+    let p95_rank = (count * 95u64 + 99u64) / 100u64
+    let p95_ns = sorted[p95_rank - 1u64]
+    let complex_per_second = length.to_f64() / (median_ns.to_f64() / 1.0e9f64)
+    let parts: Vec<str> = [
+        "case=", name
+        " length=", std.text.show(length)
+        " warmups=", std.text.show(warmups)
+        " runs=", std.text.show(count)
+        " median_ms=", std.text.show(median_ns.to_f64() / 1.0e6f64)
+        " p95_ms=", std.text.show(p95_ns.to_f64() / 1.0e6f64)
+        " mcomplex_per_s=", std.text.show(complex_per_second / 1.0e6f64)
+    ]
+    std.sys.Stdio.eprintln(std.text.join(parts, ""))
+}
+
+priv fn report_stft(move name: str, fft_size: u64, hop_size: u64, input_frames: u64, output_frames: u64, channels: u64, warmups: u64, move timings: Vec<u64>) needs { std.sys.Stdio } {
+    let sorted = sort_times(move timings)
+    let count = sorted.len()
+    let middle = count / 2u64
+    let lower = sorted[middle - 1u64]
+    let upper = sorted[middle]
+    let median_ns = lower + (upper - lower) / 2u64
+    let p95_rank = (count * 95u64 + 99u64) / 100u64
+    let p95_ns = sorted[p95_rank - 1u64]
+    let median_seconds = median_ns.to_f64() / 1.0e9f64
+    let frame_rate = output_frames.to_f64() * channels.to_f64() / median_seconds
+    let bin_count = fft_size / 2u64 + 1u64
+    let complex_rate = output_frames.to_f64() * channels.to_f64() * bin_count.to_f64() / median_seconds
+    let parts: Vec<str> = [
+        "case=", name
+        " input_frames=", std.text.show(input_frames)
+        " output_frames=", std.text.show(output_frames)
+        " channels=", std.text.show(channels)
+        " fft_size=", std.text.show(fft_size)
+        " hop_size=", std.text.show(hop_size)
+        " warmups=", std.text.show(warmups)
+        " runs=", std.text.show(count)
+        " median_ms=", std.text.show(median_ns.to_f64() / 1.0e6f64)
+        " p95_ms=", std.text.show(p95_ns.to_f64() / 1.0e6f64)
+        " mframes_per_s=", std.text.show(frame_rate / 1.0e6f64)
+        " mcomplex_per_s=", std.text.show(complex_rate / 1.0e6f64)
+    ]
+    std.sys.Stdio.eprintln(std.text.join(parts, ""))
+}
+
 pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
     provide { std.sys.Host } {
         let warmups = 2u64
@@ -185,6 +237,62 @@ pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
                 assert half.frames() == frames / 2u64
             }
             report("resample_48k_to_24k", frames, 1u64, 48000u32, warmups, move resample_times)
+        }
+        let fft_lengths: Vec<u64> = [256u64, 1024u64, 4096u64, 16384u64]
+        for s in 0..fft_lengths.len() {
+            let length = fft_lengths[s]
+            let input: Vec<bloodaudio.fft.Complex32> = Vec.with_capacity(length)
+            for i in 0..length {
+                let angle = 2.0f64 * std.f64.PI * i.to_f64() / length.to_f64()
+                input.push(bloodaudio.fft.Complex32 { re: angle.sin().to_f32(), im: (2.0f64 * angle).cos().to_f32() })
+            }
+            let plan = bloodaudio.fft.FftPlan.new(length)?
+            let plan_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let spectrum = plan.forward(input.view_of())?
+                let end = now_ns()
+                plan_times = record_time(move plan_times, run, warmups, start, end)
+                assert spectrum.len() == length
+            }
+            report_fft("fft_plan_forward", length, warmups, move plan_times)
+
+            let one_shot_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let spectrum = bloodaudio.fft.fft(input.view_of())?
+                let end = now_ns()
+                one_shot_times = record_time(move one_shot_times, run, warmups, start, end)
+                assert spectrum.len() == length
+            }
+            report_fft("fft_one_shot", length, warmups, move one_shot_times)
+        }
+        let stft_frames = 48000u64
+        let stft_spec = bloodaudio.AudioSpec.new(48000u32, 2u16)?
+        let stft_samples: Vec<f32> = Vec.with_capacity(stft_frames * 2u64)
+        for i in 0..stft_frames {
+            let phase = (i.to_f64() * 0.013089969389957472f64).sin().to_f32()
+            stft_samples.push(phase)
+            stft_samples.push(phase * 0.5f32)
+        }
+        let stft_audio = bloodaudio.AudioBuffer.from_interleaved(stft_spec, move stft_samples)?
+        let stft_sizes: Vec<u64> = [1024u64, 4096u64]
+        for s in 0..stft_sizes.len() {
+            let fft_size = stft_sizes[s]
+            let hop_size = fft_size / 4u64
+            let distance = stft_frames - 1u64
+            let frame_count = distance / hop_size + (if distance % hop_size > 0u64 { 1u64 } else { 0u64 }) + 1u64
+            let config = bloodaudio.stft.StftConfig.new(fft_size, fft_size, hop_size, bloodaudio.window.WindowKind.Hann, bloodaudio.window.WindowMode.Periodic, bloodaudio.stft.StftCentering.Centered, bloodaudio.stft.StftEndPolicy.Pad)?
+            let stft_times = Vec.with_capacity(repetitions)
+            for run in 0..total_iterations {
+                let start = now_ns()
+                let transformed = bloodaudio.stft.stft(stft_audio, config)?
+                let end = now_ns()
+                stft_times = record_time(move stft_times, run, warmups, start, end)
+                assert transformed.frame_count() == frame_count
+                assert transformed.bins().len() == frame_count * 2u64 * (fft_size / 2u64 + 1u64)
+            }
+            report_stft("stft_hann_centered", fft_size, hop_size, stft_frames, frame_count, 2u64, warmups, move stft_times)
         }
         let rss = peak_rss_kib()
         std.sys.Stdio.eprintln("peak_rss_kib=${rss}")

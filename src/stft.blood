@@ -1,0 +1,381 @@
+namespace bloodaudio.stft
+
+@derive(Copy, Eq)
+pub enum StftCentering { Centered, Uncentered }
+
+@derive(Copy, Eq)
+pub enum StftEndPolicy { Pad, DropPartial }
+
+/// STFT settings. Zero padding is the only padding mode.
+pub struct StftConfig {
+    priv plan: bloodaudio.fft.FftPlan
+    priv fft_size: u64
+    priv window_length: u64
+    priv hop_size: u64
+    priv kind: bloodaudio.window.WindowKind
+    priv mode: bloodaudio.window.WindowMode
+    priv centered: bool
+    priv pad_end: bool
+    priv window: bloodaudio.window.Window
+}
+
+/// Channel-major, then time-frame, then frequency-bin one-sided spectrum.
+pub struct StftResult {
+    priv sample_rate: u32
+    priv channels: u16
+    priv original_frames: u64
+    priv frame_count: u64
+    priv fft_size: u64
+    priv window_length: u64
+    priv hop_size: u64
+    priv kind: bloodaudio.window.WindowKind
+    priv mode: bloodaudio.window.WindowMode
+    priv centered: bool
+    priv pad_end: bool
+    priv values: Vec<bloodaudio.fft.Complex32>
+}
+
+priv fn checked_product(left: u64, right: u64, detail: str) -> u64 fails { bloodaudio.AudioError } {
+    let product = left.checked_mul(right) ?? 0u64
+    if left > 0u64 && right > 0u64 && product == 0u64 {
+        fail .SizeOverflow { detail: detail.clone() }
+    }
+    product
+}
+
+priv fn frame_count(extent: u64, window_length: u64, hop_size: u64, pad_end: bool) -> u64 {
+    if extent < window_length {
+        if pad_end { 1u64 } else { 0u64 }
+    } else {
+        let difference = extent - window_length
+        let whole = difference / hop_size
+        let remainder = difference % hop_size
+        if pad_end {
+            whole + (if remainder > 0u64 { 1u64 } else { 0u64 }) + 1u64
+        } else {
+            whole + 1u64
+        }
+    }
+}
+
+/// Validates FFT/window/hop dimensions and builds reusable FFT and window plans.
+pub fn StftConfig.new(fft_size: u64, window_length: u64, hop_size: u64, kind: bloodaudio.window.WindowKind, mode: bloodaudio.window.WindowMode, centering: StftCentering, end_policy: StftEndPolicy) -> StftConfig fails { bloodaudio.AudioError } {
+    if window_length == 0u64 {
+        fail .InvalidParameter { name: "window_length", detail: "must be positive" }
+    }
+    if window_length > fft_size {
+        fail .InvalidParameter { name: "window_length", detail: "must not exceed fft_size" }
+    }
+    if hop_size == 0u64 || hop_size > window_length {
+        fail .InvalidParameter { name: "hop_size", detail: "must be in 1..=window_length" }
+    }
+    let centered = centering == StftCentering.Centered
+    let pad_end = end_policy == StftEndPolicy.Pad
+    let plan = bloodaudio.fft.FftPlan.new(fft_size)?
+    let window = bloodaudio.window.Window.new(window_length, kind, mode)?
+    StftConfig { plan, fft_size, window_length, hop_size, kind, mode, centered, pad_end, window }
+}
+
+pub fn StftConfig.fft_size(config: StftConfig) -> u64 { config.fft_size }
+pub fn StftConfig.window_length(config: StftConfig) -> u64 { config.window_length }
+pub fn StftConfig.hop_size(config: StftConfig) -> u64 { config.hop_size }
+pub fn StftConfig.centered(config: StftConfig) -> bool { config.centered }
+pub fn StftConfig.pad_end(config: StftConfig) -> bool { config.pad_end }
+pub fn StftConfig.window_kind(config: StftConfig) -> bloodaudio.window.WindowKind { config.kind }
+pub fn StftConfig.window_mode(config: StftConfig) -> bloodaudio.window.WindowMode { config.mode }
+
+/// Number of one-sided bins, N/2+1.
+pub fn StftResult.bin_count(result: StftResult) -> u64 {
+    result.fft_size / 2u64 + 1u64
+}
+
+pub fn StftResult.sample_rate(result: StftResult) -> u32 { result.sample_rate }
+pub fn StftResult.channels(result: StftResult) -> u16 { result.channels }
+pub fn StftResult.original_frames(result: StftResult) -> u64 { result.original_frames }
+pub fn StftResult.frame_count(result: StftResult) -> u64 { result.frame_count }
+pub fn StftResult.fft_size(result: StftResult) -> u64 { result.fft_size }
+pub fn StftResult.window_length(result: StftResult) -> u64 { result.window_length }
+pub fn StftResult.hop_size(result: StftResult) -> u64 { result.hop_size }
+pub fn StftResult.centered(result: StftResult) -> bool { result.centered }
+pub fn StftResult.pad_end(result: StftResult) -> bool { result.pad_end }
+pub fn StftResult.window_kind(result: StftResult) -> bloodaudio.window.WindowKind { result.kind }
+pub fn StftResult.window_mode(result: StftResult) -> bloodaudio.window.WindowMode { result.mode }
+pub fn StftResult.bins(result: StftResult) -> [bloodaudio.fft.Complex32] { result.values.view_of() }
+
+/// Frequency of a one-sided bin in Hz.
+pub fn StftResult.frequency_hz(result: StftResult, bin: u64) -> f64 fails { bloodaudio.AudioError } {
+    if bin >= result.bin_count() {
+        fail .InvalidParameter { name: "bin", detail: "frequency bin is out of range" }
+    }
+    bin.to_f64() * result.sample_rate.to_f64() / result.fft_size.to_f64()
+}
+
+/// Time coordinate of a frame center when centered, otherwise its window center.
+pub fn StftResult.frame_time_seconds(result: StftResult, frame: u64) -> f64 fails { bloodaudio.AudioError } {
+    if frame >= result.frame_count {
+        fail .InvalidParameter { name: "frame", detail: "time frame is out of range" }
+    }
+    let center_offset = if result.centered { 0.0f64 } else { result.window_length.to_f64() / 2.0f64 }
+    (frame.to_f64() * result.hop_size.to_f64() + center_offset) / result.sample_rate.to_f64()
+}
+
+/// Copies one channel/time frame's bins in frequency order.
+pub fn StftResult.frame_bins(result: StftResult, channel: u64, frame: u64) -> Vec<bloodaudio.fft.Complex32> fails { bloodaudio.AudioError } {
+    if channel >= result.channels.to_u64() || frame >= result.frame_count {
+        fail .InvalidParameter { name: "frame", detail: "channel or time frame is out of range" }
+    }
+    let offset = (channel * result.frame_count + frame) * result.bin_count()
+    let bins: Vec<bloodaudio.fft.Complex32> = Vec.with_capacity(result.bin_count())
+    for bin in 0..result.bin_count() { bins.push(result.values[offset + bin]) }
+    bins
+}
+
+priv fn source_index(padded_start: u64, left_pad: u64, offset: u64, original_frames: u64) -> Option<u64> {
+    if padded_start >= left_pad {
+        let base = padded_start - left_pad
+        if base < original_frames && offset < original_frames - base {
+            Option<u64>.Some(base + offset)
+        } else {
+            Option<u64>.None
+        }
+    } else {
+        let missing = left_pad - padded_start
+        if offset >= missing {
+            let index = offset - missing
+            if index < original_frames { Option<u64>.Some(index) } else { Option<u64>.None }
+        } else {
+            Option<u64>.None
+        }
+    }
+}
+
+/// Computes channel-independent one-sided spectra. Flattened layout is
+/// (channel * frame_count + frame) * bin_count + bin.
+pub fn stft(audio: bloodaudio.AudioBuffer, config: StftConfig) -> StftResult fails { bloodaudio.AudioError } {
+    let original_frames = audio.frames()
+    let left_pad = if config.centered { config.window_length / 2u64 } else { 0u64 }
+    let right_pad = if config.centered { config.window_length - 1u64 - left_pad } else { 0u64 }
+    let extent = if original_frames == 0u64 {
+        0u64
+    } else {
+        let with_left = original_frames.checked_add(left_pad) ?? 0u64
+        if with_left == 0u64 { fail .SizeOverflow { detail: "STFT padded frame count overflows" } }
+        let padded = with_left.checked_add(right_pad) ?? 0u64
+        if padded == 0u64 { fail .SizeOverflow { detail: "STFT padded frame count overflows" } }
+        padded
+    }
+    let frames = if original_frames == 0u64 { 0u64 } else { frame_count(extent, config.window_length, config.hop_size, config.pad_end) }
+    let bins = config.fft_size / 2u64 + 1u64
+    let frame_bins = checked_product(frames, bins, "STFT frame-bin count overflows")?
+    let total_bins = checked_product(frame_bins, audio.spec().channels().to_u64(), "STFT channel-bin count overflows")?
+    if total_bins > 16777216u64 {
+        fail .ResourceLimit { detail: "STFT output exceeds 16,777,216 complex bins" }
+    }
+
+    let output: Vec<bloodaudio.fft.Complex32> = Vec.with_capacity(total_bins)
+    let channels = audio.spec().channels().to_u64()
+    for channel in 0..channels {
+        for frame in 0..frames {
+            let padded_start = frame * config.hop_size
+            let frame_input = Vec.filled(config.fft_size, 0.0f32)
+            {
+                let values = frame_input.items.slice_mut(0u64, config.fft_size)
+                for offset in 0..config.window_length {
+                    let sample = match source_index(padded_start, left_pad, offset, original_frames) {
+                        .Some(index) => audio.samples()[index * channels + channel],
+                        .None => 0.0f32,
+                    }
+                    values[offset] = sample * config.window.coefficients()[offset]
+                }
+            }
+            let spectrum = config.plan.real_forward(frame_input.view_of())?
+            for bin in 0..bins { output.push(spectrum[bin]) }
+        }
+    }
+    StftResult {
+        sample_rate: audio.spec().sample_rate(),
+        channels: audio.spec().channels(),
+        original_frames,
+        frame_count: frames,
+        fft_size: config.fft_size,
+        window_length: config.window_length,
+        hop_size: config.hop_size,
+        kind: config.kind,
+        mode: config.mode,
+        centered: config.centered,
+        pad_end: config.pad_end,
+        values: output,
+    }
+}
+
+/// Reconstructs the stored original length by weighted overlap-add.
+pub fn istft(result: StftResult) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let spec = bloodaudio.AudioSpec.new(result.sample_rate, result.channels)?
+    if result.original_frames == 0u64 { return bloodaudio.AudioBuffer.zeros(spec, 0u64)? }
+    let sample_count = checked_product(result.original_frames, result.channels.to_u64(), "ISTFT sample count overflows")?
+    if sample_count > 16777216u64 {
+        fail .ResourceLimit { detail: "ISTFT output exceeds 16,777,216 samples" }
+    }
+    let plan = bloodaudio.fft.FftPlan.new(result.fft_size)?
+    let window = bloodaudio.window.Window.new(result.window_length, result.kind, result.mode)?
+    let left_pad = if result.centered { result.window_length / 2u64 } else { 0u64 }
+    let bins = result.bin_count()
+    let sums = Vec.filled(sample_count, 0.0f64)
+    let weights = Vec.filled(result.original_frames, 0.0f64)
+
+    for frame in 0..result.frame_count {
+        let padded_start = frame * result.hop_size
+        for offset in 0..result.window_length {
+            let index = source_index(padded_start, left_pad, offset, result.original_frames)
+            if index is .Some(sample_index) {
+                let coefficient = window.coefficients()[offset].to_f64()
+                weights[sample_index] += coefficient * coefficient
+            }
+        }
+    }
+
+    for channel in 0..result.channels.to_u64() {
+        for frame in 0..result.frame_count {
+            let start = (channel * result.frame_count + frame) * bins
+            let frame_spectrum: Vec<bloodaudio.fft.Complex32> = Vec.with_capacity(bins)
+            for bin in 0..bins { frame_spectrum.push(result.values[start + bin]) }
+            let time = plan.real_inverse(frame_spectrum.view_of())?
+            let padded_start = frame * result.hop_size
+            for offset in 0..result.window_length {
+                let index = source_index(padded_start, left_pad, offset, result.original_frames)
+                if index is .Some(sample_index) {
+                    let sample_offset = sample_index * result.channels.to_u64() + channel
+                    sums[sample_offset] += time[offset].to_f64() * window.coefficients()[offset].to_f64()
+                }
+            }
+        }
+    }
+
+    let output: Vec<f32> = Vec.with_capacity(sample_count)
+    for frame in 0..result.original_frames {
+        if weights[frame] == 0.0f64 {
+            fail .InvalidParameter { name: "stft", detail: "window, hop and padding leave an uncovered sample" }
+        }
+        for channel in 0..result.channels.to_u64() {
+            let index = frame * result.channels.to_u64() + channel
+            let value = sums[index] / weights[frame]
+            if !value.is_finite() || value.abs() > std.f32.MAX.to_f64() {
+                fail .NonFiniteSample { at: index }
+            }
+            output.push(value.to_f32())
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(spec, move output)?
+}
+
+test "STFT shape, axes, time and frequency mapping" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 0.0f32, 0.0f32, 1.0f32, -1.0f32, 0.0f32, 0.0f32, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, -1.0f32, 0.0f32])?
+    let config = StftConfig.new(8u64, 4u64, 2u64, bloodaudio.window.WindowKind.Rectangular, bloodaudio.window.WindowMode.Symmetric, StftCentering.Uncentered, StftEndPolicy.Pad)?
+    let result = stft(audio, config)?
+    assert result.sample_rate() == 8000u32
+    assert result.channels() == 2u16
+    assert result.original_frames() == 7u64
+    assert result.frame_count() == 3u64
+    assert result.bin_count() == 5u64
+    assert result.bins().len() == 30u64
+    assert result.frequency_hz(1u64)? == 1000.0f64
+    assert result.frame_time_seconds(1u64)? == 0.0005f64
+    assert result.frame_bins(1u64, 2u64)?.len() == 5u64
+}
+
+test "STFT keeps stereo channels independent and pads partial end frames" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let samples: Vec<f32> = Vec.new()
+    for i in 0..10u64 {
+        let tone = if i % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+        samples.push(tone)
+        samples.push(0.0f32)
+    }
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, move samples)?
+    let config = StftConfig.new(8u64, 8u64, 4u64, bloodaudio.window.WindowKind.Rectangular, bloodaudio.window.WindowMode.Symmetric, StftCentering.Uncentered, StftEndPolicy.Pad)?
+    let result = stft(audio, config)?
+    assert result.frame_count() == 2u64
+    let left = result.frame_bins(0u64, 0u64)?
+    assert left[0].re.abs() < 0.00001f32
+    assert left[2].re.abs() < 0.00001f32
+    assert left[4].re.abs() > 7.9f32
+    for frame in 0..result.frame_count() {
+        let right = result.frame_bins(1u64, frame)?
+        for bin in 0..right.len() {
+            assert right[bin].re == 0.0f32
+            assert right[bin].im == 0.0f32
+        }
+    }
+}
+
+test "centered STFT and ISTFT preserve boundary impulses, partial hops and stereo" {
+    let spec = bloodaudio.AudioSpec.new(16000u32, 2u16)?
+    let samples: Vec<f32> = Vec.new()
+    for i in 0..13u64 {
+        let left = if i == 0u64 { 1.0f32 } else if i == 12u64 { -0.75f32 } else { (((i * 37u64 + 11u64) % 17u64).to_f64() / 17.0f64 - 0.5f64).to_f32() }
+        let right = if i == 0u64 { -0.5f32 } else if i == 12u64 { 0.25f32 } else { (((i * 23u64 + 7u64) % 13u64).to_f64() / 13.0f64 - 0.5f64).to_f32() }
+        samples.push(left)
+        samples.push(right)
+    }
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, move samples)?
+    let config = StftConfig.new(8u64, 8u64, 4u64, bloodaudio.window.WindowKind.Hann, bloodaudio.window.WindowMode.Periodic, StftCentering.Centered, StftEndPolicy.Pad)?
+    let result = stft(audio, config)?
+    assert result.frame_count() == 4u64
+    let restored = istft(result)?
+    assert restored.frames() == audio.frames()
+    assert restored.spec().channels() == audio.spec().channels()
+    for i in 0..audio.sample_count() {
+        assert (restored.samples()[i] - audio.samples()[i]).abs() <= 0.0002f32
+    }
+}
+
+test "STFT handles empty, silent and shorter-than-window signals" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let config = StftConfig.new(8u64, 8u64, 4u64, bloodaudio.window.WindowKind.Hann, bloodaudio.window.WindowMode.Periodic, StftCentering.Centered, StftEndPolicy.Pad)?
+    let empty = bloodaudio.AudioBuffer.zeros(spec, 0u64)?
+    let empty_result = stft(empty, config)?
+    assert empty_result.frame_count() == 0u64
+    assert istft(empty_result)?.frames() == 0u64
+
+    let short = bloodaudio.AudioBuffer.from_interleaved(spec, [-0.5f32, 0.25f32, 1.0f32])?
+    let short_result = stft(short, config)?
+    assert short_result.frame_count() == 2u64
+    let short_restored = istft(short_result)?
+    assert short_restored.frames() == 3u64
+    for i in 0..3u64 { assert (short_restored.samples()[i] - short.samples()[i]).abs() <= 0.0002f32 }
+
+    let silence = bloodaudio.AudioBuffer.zeros(spec, 3u64)?
+    let silence_restored = istft(stft(silence, config)?)?
+    assert silence_restored.frames() == 3u64
+    for i in 0..3u64 { assert silence_restored.samples()[i] == 0.0f32 }
+}
+
+test "STFT rejects invalid dimensions and ISTFT rejects uncovered samples" {
+    let invalid = try {
+        StftConfig.new(8u64, 4u64, 0u64, bloodaudio.window.WindowKind.Hann, bloodaudio.window.WindowMode.Periodic, StftCentering.Uncentered, StftEndPolicy.DropPartial)?
+        0u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    let short_window = try {
+        StftConfig.new(8u64, 9u64, 4u64, bloodaudio.window.WindowKind.Hann, bloodaudio.window.WindowMode.Periodic, StftCentering.Uncentered, StftEndPolicy.DropPartial)?
+        0u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    assert invalid == 1u64
+    assert short_window == 2u64
+
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 0.0f32, -1.0f32, 0.0f32])?
+    let config = StftConfig.new(4u64, 4u64, 4u64, bloodaudio.window.WindowKind.Hann, bloodaudio.window.WindowMode.Symmetric, StftCentering.Uncentered, StftEndPolicy.DropPartial)?
+    let result = stft(audio, config)?
+    let uncovered = try { istft(result)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 3u64
+        e => fail e
+    }
+    assert uncovered == 3u64
+}

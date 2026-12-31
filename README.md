@@ -9,14 +9,15 @@ types.
 
 ## Status
 
-v0.1.0 is implemented and tested. What works is exactly what this README
-and `docs/api-reference.md` describe; deferred features are listed under
-Limitations and in `docs/roadmap.md`. No unsupported feature is advertised
-as implemented.
+v0.1.0 is implemented and tested. This development worktree also includes
+unreleased M2 spectral DSP functionality; it is not a release or an ABI
+compatibility promise. What works is described here and in
+`docs/api-reference.md`; deferred features are listed under Limitations and in
+`docs/roadmap.md`.
 
 - Verified platform/toolchain: Linux x86_64 (NixOS 26.05, WSL2) with Blood
   0.0.28 (`#de7e0ab5`). Other platforms are untested goals.
-- 76 native tests, CLI contract tests executing the real binary, a
+- 99 native tests, CLI contract tests executing the real binary, a
   committed conformance fixture corpus, and Nix `flake check` in CI.
 - Numerical contracts with measured resampler response:
   `docs/numerical-contracts.md`. Benchmarks: `benchmarks/RESULTS.md`.
@@ -35,6 +36,12 @@ as implemented.
   mono/stereo conversion, track assembly.
 - Gain (linear/dB/clip/peak normalize) and analysis (peak, dBFS, RMS,
   energy, zero-crossing rate).
+- Radix-2 complex and real FFT/IFFT with reusable twiddle plans, for powers of
+  two from 1 through 1,048,576. Retain plans for repeated transforms.
+- Symmetric and periodic rectangular, Hann, Hamming and Blackman windows;
+  channel-independent STFT/ISTFT with weighted overlap-add reconstruction.
+- Magnitude, power, phase, one-sided amplitude/power, explicit-reference dB,
+  and one-sided periodogram PSD helpers.
 - Band-limited offline resampling (windowed sinc, anti-aliasing) with
   measured response criteria.
 - Mixing: sum, fades, crossfade. No hidden limiters.
@@ -89,12 +96,12 @@ bloodaudio.write("output.wav", output, bloodaudio.wav.WriteOptions.new())?
 Full signatures, units, ownership, errors and complexity:
 `docs/api-reference.md`.
 
-## Limitations (v0.1)
+## Limitations (current worktree)
 
 - Full-buffer memory model: whole signals live in memory; real-time safety
   is not guaranteed; resampling is offline only.
 - Compressed codecs, RF64/RIFX, WAVE_FORMAT_EXTENSIBLE, device I/O,
-  playback/recording, streaming DSP, FFT/STFT, LUFS/true peak, VAD, pitch
+  playback/recording, streaming DSP, LUFS/true peak, VAD, pitch
   tracking, time stretching, audio graphs, multichannel speaker mapping,
   SIMD kernels and Python bindings are NOT implemented. See
   `docs/roadmap.md`.

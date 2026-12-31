@@ -83,6 +83,43 @@ decisions and `benchmarks/RESULTS.md` for performance measurements.
 - Generators use a bounded phase accumulator (wrapped to [0, 2*pi) every
   step); periodicity is asserted within 1e-6 after 8 periods.
 
+## Radix-2 FFT
+
+- Supported lengths are powers of two from 1 through 1,048,576. There is no
+  implicit zero-padding and no arbitrary-length algorithm.
+- Complex forward output uses the negative exponential and no normalization;
+  inverse uses the positive exponential and divides each result by N. The
+  forward and inverse operate on a borrowed input view and return independent
+  output storage.
+- Plans precompute N/2 forward twiddles and reuse them across calls. Bit
+  reversal is performed without a separate permutation allocation. The output
+  vector is allocated per call. Real transforms currently use a full complex
+  work vector, then retain bins 0 through N/2.
+- Real half-spectra contain N/2+1 bins. DC is bin 0; Nyquist is bin N/2 for
+  even N. The DC and Nyquist imaginary components must be exactly zero for
+  inverse real transforms. For N=1, the spectrum contains only DC.
+- Roots are computed in f64 and stored as f32. Butterfly products and sums use
+  f64 intermediates and are rounded to f32 at each stage. Nonfinite inputs or
+  outputs outside the f32 range fail `NonFiniteSample` rather than silently
+  propagating overflow.
+- Independent O(N^2) DFT comparison at N=8 is asserted within 2e-5 absolute
+  error. A deterministic bounded N=4096 complex round trip is asserted within
+  1e-4 maximum absolute error. Tests also cover N=1, impulse, DC, exact-bin
+  sine/cosine, Parseval, conjugate symmetry, invalid lengths and plan reuse.
+- `FftPlan` is immutable during execution and has no global state. Its current
+  cap and per-call allocations are implementation limits, not ABI guarantees.
+
+## Windows, STFT and spectral quantities
+
+- Supported windows: rectangular `1`, Hann `0.5 - 0.5*cos(phase)`, Hamming `0.54 - 0.46*cos(phase)`, Blackman `0.42 - 0.5*cos(phase) + 0.08*cos(2*phase)`. Symmetric uses `phase=2*pi*n/(N-1)`; periodic uses `phase=2*pi*n/N`. N=0 is invalid; N=1 is defined as `[1]`. Coefficients are computed in f64 and stored in f32. Coherent gain is `sum(w)/N`, energy gain is `sum(w^2)/N`, and ENBW is `N*sum(w^2)/sum(w)^2`; each is computed from stored coefficients.
+- `window.apply` multiplies each frame of each channel by the same coefficient. It neither mixes channels nor normalizes samples.
+- STFT requires `0 < hop <= window_length <= fft_size`. It applies the analysis window, zero pads from window length to FFT size, then computes each channel independently. The stored axes are channel, frame, bin, with one-sided bins `0..=fft_size/2`. Bin frequency is `k*sample_rate/fft_size`.
+- Padding is zero extension. Centered mode adds `floor(window_length/2)` zeros on the left and `window_length-1-left` on the right, so frame 0 is centered at input sample 0. `Pad` emits enough frames to include a partial end; `DropPartial` emits full windows only. Empty input yields no frames. Uncentered time stamps use `frame*hop + window_length/2`; centered timestamps use `frame*hop`.
+- ISTFT restores the stored original frame count. It reconstructs a real frame, multiplies by the synthesis window, accumulates samples and `w^2`, then divides by the accumulated weight. A zero-weight original sample is an error, not silent output. Reconstruction tolerance is 2e-4 for the tested centered periodic-Hann configuration with partial end padding; other configurations are checked at runtime for nonzero weights but are not exhaustively fixture-measured.
+- Raw magnitude is `|X|`; raw power is `|X|^2`. One-sided magnitude and power double interior bins only, not DC or Nyquist. One-sided tone amplitude uses `alpha*|X|/sum(w)`, where alpha is 1 at DC/Nyquist and 2 at interior bins. This is coherent-gain compensation for bin-centered tones; it is distinct from PSD normalization.
+- Amplitude dB is `max(floor_db, 20*log10(amplitude/reference))`; power dB is `max(floor_db, 10*log10(power/reference))`. Both reference and floor are explicit. Zero magnitude/power maps to the requested floor. Phase uses atan2 in radians, with zero spectrum phase defined as zero.
+- One-sided periodogram PSD is `alpha*|X[k]|^2 / (sample_rate*sum(w^2))`, in input-units squared per Hz. Alpha is 1 at DC/Nyquist and 2 at interior bins. This energy normalization is not coherent-gain correction. No PSD decibel conversion or visualization is implicit.
+
 ## Resampling
 
 Algorithm (brief section 11, implemented in `src/resample.blood`):

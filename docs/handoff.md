@@ -216,3 +216,43 @@ and `benchmarks/RESULTS.md`.
 
 Next smallest task: propose and implement the radix-2 FFT/IFFT after M1 review.
 The user-provided brief remains unmodified.
+
+## Engineering brief (2) task-0003 M2 handoff
+
+Status: BA-010 through BA-013 implemented and verified; paused for milestone review before M3. No stable ABI, release, tag or publication is implied.
+
+Date: 2026-12-31. Toolchain: Blood 0.0.28 (`#de7e0ab5`), Linux x86_64, NixOS 26.05 under WSL2, Intel Core Ultra 7 355.
+
+### Scope completed
+
+- BA-010: added reusable radix-2 complex and real forward/inverse FFT plans, one-sided real spectra, checked size limits, numerical contract tests and a direct DFT oracle.
+- BA-011: added rectangular, Hann, Hamming and Blackman windows in symmetric and periodic modes, with coherent gain, energy gain, energy sum and ENBW metrics.
+- BA-012: added reusable STFT configuration, centered/uncentered and pad/drop policies, per-channel spectra, time/frequency mapping, and weighted overlap-add ISTFT with uncovered-sample rejection.
+- BA-013: added magnitude, power, phase, one-sided scaling, coherent-gain-corrected tone amplitude, explicit-reference dB and energy-normalized one-sided PSD.
+- Updated `docs/api-reference.md`, `docs/numerical-contracts.md`, README and changelog. Added repeatable FFT and STFT release benchmarks.
+
+### Validation
+
+| Command | Result |
+|---|---|
+| `blood test --show-output` | 99/99 passed (`check-0141`) |
+| `blood check` | passed (`check-0142`) |
+| `blood lint` | 0 findings (`check-0143`) |
+| `git diff --check` | passed (`check-0144`) |
+| CLI build and `bash tests/integration/cli_smoke.sh` | passed (`check-0130`, `check-0131`) |
+| Fixture consistency | passed (`check-0132`) |
+| Independent consumer | passed (`check-0133`) |
+| `nix build path:. --no-link` | passed (`check-0145`) |
+| `nix flake check path:.` | passed on rerun (`check-0146`) |
+| `blood run --release bloodaudio.bench.main` | passed; FFT and STFT results recorded in `benchmarks/RESULTS.md` (`check-0127`) |
+
+### Limitations
+
+- STFT and ISTFT are full-buffer operations, capped at 16,777,216 complex bins and 16,777,216 interleaved output samples. Allocation exhaustion remains a runtime trap.
+- PSD callers must supply the same window used for the analyzed spectrum. Coherent-gain amplitude correction is for bin-centered tones and is separate from PSD normalization.
+- STFT performance was measured only for one-second 48 kHz stereo input at FFT sizes 1024 and 4096. Timings are shared WSL2 observations, not guarantees.
+- No mel features, filters or convolution were added in M2. The supplied brief remains unmodified.
+
+### Changed files
+
+`src/fft.blood`, `src/window.blood`, `src/stft.blood`, `src/spectral.blood`, `src/bloodaudio.blood`, `docs/api-reference.md`, `docs/numerical-contracts.md`, `README.md`, `CHANGELOG.md`, `benchmarks/main.blood`, and `benchmarks/RESULTS.md`.

@@ -227,6 +227,110 @@ existing path on success (sibling temporary file and rename); validation errors
 occur before touching it. Atomic visibility is not a crash-durability guarantee
 because no fsync contract is exposed.
 
+## Module `bloodaudio.fft` (`src/fft.blood`)
+
+```text
+Complex32 { re: f32, im: f32 }       // @derive(Copy)
+FftPlan.new(length: u64) -> FftPlan fails { AudioError }
+FftPlan.length(plan: FftPlan) -> u64
+FftPlan.forward(plan, input: [Complex32]) -> Vec<Complex32> fails { AudioError }
+FftPlan.inverse(plan, input: [Complex32]) -> Vec<Complex32> fails { AudioError }
+FftPlan.real_forward(plan, input: [f32]) -> Vec<Complex32> fails { AudioError }
+FftPlan.real_inverse(plan, spectrum: [Complex32]) -> Vec<f32> fails { AudioError }
+fft / ifft(input: [Complex32]) -> Vec<Complex32> fails { AudioError }
+real_fft(input: [f32]) -> Vec<Complex32> fails { AudioError }
+real_ifft(spectrum: [Complex32]) -> Vec<f32> fails { AudioError }
+```
+
+Only radix-2 lengths from 1 through 1,048,576 are accepted. Zero and non-power-of-two lengths fail `InvalidParameter`; lengths above the cap fail `ResourceLimit`.
+Inputs are borrowed and unchanged, outputs are newly allocated. The API handles one signal at a time; it does not interpret channels or AudioBuffer layout.
+Nonfinite inputs and results outside f32 range fail `NonFiniteSample`. No input is padded.
+
+The complex forward transform is `X[k] = sum(x[n] * exp(-i*2*pi*k*n/N))`; it is unscaled. The inverse uses the positive sign and divides by N. A real transform returns N/2+1 bins. Bin 0 is DC; for even N, bin N/2 is Nyquist.
+Those boundary bins must have zero imaginary part for `real_inverse`. For N=1, the sole bin is DC. Standalone functions create a plan per call; retain `FftPlan` to reuse its precomputed twiddles.
+Each transform still allocates its output. Real transforms currently allocate more than one full-length complex work vector.
+
+Example:
+
+```text
+let plan = bloodaudio.fft.FftPlan.new(8)?
+let spectrum = plan.real_forward([0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0])?
+let restored = plan.real_inverse(spectrum.view_of())?
+```
+
+Plan construction stores N/2 twiddles in O(N) space; each execution is O(N log N). The explicit length cap bounds work allocations, but allocation failure remains a runtime trap in Blood.
+
+## Module `bloodaudio.window` (`src/window.blood`)
+
+```text
+WindowKind = Rectangular | Hann | Hamming | Blackman
+WindowMode = Symmetric | Periodic
+Window.new(length: u64, kind: WindowKind, mode: WindowMode) -> Window fails { AudioError }
+Window.length(w) -> u64
+Window.coefficients(w) -> [f32]
+Window.coherent_gain(w) -> f64
+Window.energy_gain(w) -> f64
+Window.energy_sum(w) -> f64
+Window.enbw_bins(w) -> f64 fails { AudioError }
+window.apply(audio: AudioBuffer, w: Window) -> AudioBuffer fails { AudioError }
+```
+
+Symmetric uses denominator N-1; periodic uses N. Length zero fails `InvalidParameter`; length one is `[1]` for all kinds. The current maximum is 1,048,576.
+
+Gains are computed from the stored f32 coefficients: coherent gain is `sum(w)/N`, energy gain is `sum(w^2)/N`, and ENBW is `N*sum(w^2)/sum(w)^2`. ENBW fails when coherent gain is zero. `window.apply` requires one coefficient per frame, applies each coefficient independently to every channel, and does not normalize.
+
+## Module `bloodaudio.stft` (`src/stft.blood`)
+
+```text
+StftCentering = Centered | Uncentered
+StftEndPolicy = Pad | DropPartial
+StftConfig.new(fft_size: u64, window_length: u64, hop_size: u64,
+    kind: bloodaudio.window.WindowKind, mode: bloodaudio.window.WindowMode,
+    centering: StftCentering, end_policy: StftEndPolicy)
+    -> StftConfig fails { AudioError }
+StftConfig.fft_size/window_length/hop_size(config) -> u64
+StftConfig.centered/pad_end(config) -> bool
+StftConfig.window_kind(config) -> bloodaudio.window.WindowKind
+StftConfig.window_mode(config) -> bloodaudio.window.WindowMode
+stft(audio: AudioBuffer, config: StftConfig) -> StftResult fails { AudioError }
+istft(result: StftResult) -> AudioBuffer fails { AudioError }
+StftResult.sample_rate/channels/original_frames/frame_count/fft_size/window_length/hop_size/bin_count -> integer metadata
+StftResult.window_kind/window_mode(result) -> WindowKind/WindowMode
+StftResult.bins(result) -> [bloodaudio.fft.Complex32]
+StftResult.frame_bins(result, channel, frame) -> Vec<Complex32> fails { AudioError }
+StftResult.frequency_hz(result, bin) -> f64 fails { AudioError }
+StftResult.frame_time_seconds(result, frame) -> f64 fails { AudioError }
+
+Require `0 < hop_size <= window_length <= fft_size`; `fft_size` follows the FFT power-of-two and size limits. Padding is zero extension only. Centered frames have a left pad of floor(window_length/2) and enough right pad to make window_length-1 total center padding. `Pad` adds zero-padded end frames to include a partial final window; `DropPartial` emits only full windows. Empty input produces zero frames.
+
+Centered frame timestamps are `frame*hop/sample_rate`; uncentered timestamps are `(frame*hop + window_length/2)/sample_rate`. Frequency bin k is `k*sample_rate/fft_size`.
+
+Spectrum storage is channel-major, then time frame, then frequency bin, at `(channel*frame_count + frame)*bin_count + bin`. Channels are transformed independently. `istft` reconstructs the recorded original length using weighted overlap-add and divides each sample by its accumulated `sum(w^2)` weight. It fails if any original sample has zero total weight, so unsupported boundary/hop combinations are not silently returned as silence.
+
+STFT output is limited to 16,777,216 complex bins and ISTFT output to 16,777,216 interleaved samples. Allocations are full-buffer and are not recoverable on exhaustion.
+
+## Module `bloodaudio.spectral` (`src/spectral.blood`)
+
+```text
+magnitude(spectrum: [Complex32]) -> Vec<f64> fails { AudioError }
+power(spectrum: [Complex32]) -> Vec<f64> fails { AudioError }
+phase(spectrum: [Complex32]) -> Vec<f64> fails { AudioError }
+one_sided_amplitude(spectrum: [Complex32], fft_size: u64, window: Window)
+    -> Vec<f64> fails { AudioError }
+one_sided_magnitude(values: [f64], fft_size: u64) -> Vec<f64> fails { AudioError }
+one_sided_power(values: [f64], fft_size: u64) -> Vec<f64> fails { AudioError }
+amplitude_db(magnitudes: [f64], reference: f64, floor_db: f64) -> Vec<f64> fails { AudioError }
+power_db(powers: [f64], reference: f64, floor_db: f64) -> Vec<f64> fails { AudioError }
+power_spectral_density(spectrum: [Complex32], fft_size: u64,
+    sample_rate: u32, window: Window) -> Vec<f64> fails { AudioError }
+```
+
+Magnitude and power are raw `|X|` and `|X|^2`; neither applies one-sided scaling or window compensation. `one_sided_magnitude` and `one_sided_power` double interior bins only, never DC or even-N Nyquist.
+
+`one_sided_amplitude` additionally divides by the coefficient sum (window coherent gain times window length) and is intended for bin-centered tones; it does not divide by FFT size when the window is shorter than the FFT. dB functions use 20 log10(amplitude/reference) or 10 log10(power/reference), clamp silence and values below the explicit floor, and reject negative/nonfinite inputs or nonpositive/nonfinite references. Phase is in radians; phase of zero is zero.
+
+PSD uses the one-sided periodogram `|X[k]|^2 / (sample_rate * sum(w^2))`, doubled only for interior bins. Units are input-units squared per Hz. Pass the same analysis window used for the FFT; PSD's energy normalization is distinct from coherent-gain compensation for tone amplitude. No PSD dB conversion or visualization is implicit.
+
 ## Errors
 
 `AudioError` variants (payloads carry actionable context):

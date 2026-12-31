@@ -1,0 +1,432 @@
+namespace bloodaudio.fft
+
+/// Single-precision complex value used by the FFT API.
+@derive(Copy)
+pub struct Complex32 {
+    pub re: f32
+    pub im: f32
+}
+
+/// Reusable radix-2 transform plan. The forward roots are precomputed once.
+pub struct FftPlan {
+    priv length: u64
+    priv roots: Vec<Complex32>
+}
+
+priv fn is_power_of_two(length: u64) -> bool {
+    if length == 0u64 { return false }
+    let value = length
+    while value > 1u64 {
+        if value % 2u64 != 0u64 { return false }
+        value /= 2u64
+    }
+    true
+}
+
+priv fn validate_complex_input(input: [Complex32], length: u64) fails { bloodaudio.AudioError } {
+    if input.len() != length {
+        fail .InvalidParameter { name: "input", detail: "length must match the FFT plan" }
+    }
+    for i in 0..length {
+        if !input[i].re.is_finite() || !input[i].im.is_finite() {
+            fail .NonFiniteSample { at: i }
+        }
+    }
+}
+
+priv fn complex_from_f64(re: f64, im: f64, at: u64) -> Complex32 fails { bloodaudio.AudioError } {
+    let limit = std.f32.MAX.to_f64()
+    if !re.is_finite() || !im.is_finite() || re.abs() > limit || im.abs() > limit {
+        fail .NonFiniteSample { at }
+    }
+    Complex32 { re: re.to_f32(), im: im.to_f32() }
+}
+
+/// Constructs a plan for a power-of-two length from 1 through 1,048,576.
+pub fn FftPlan.new(length: u64) -> FftPlan fails { bloodaudio.AudioError } {
+    if !is_power_of_two(length) {
+        fail .InvalidParameter { name: "length", detail: "must be a positive power of two" }
+    }
+    if length > 1048576u64 {
+        fail .ResourceLimit { detail: "FFT length exceeds 1,048,576 samples" }
+    }
+    let roots = Vec.with_capacity(length / 2u64)
+    for k in 0..length / 2u64 {
+        let angle = -2.0f64 * std.f64.PI * k.to_f64() / length.to_f64()
+        roots.push(Complex32 { re: angle.cos().to_f32(), im: angle.sin().to_f32() })
+    }
+    FftPlan { length, roots }
+}
+
+pub fn FftPlan.length(plan: FftPlan) -> u64 {
+    plan.length
+}
+
+priv fn transform(plan: FftPlan, input: [Complex32], inverse: bool) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    validate_complex_input(input, plan.length)?
+    let output = input.to_vec()
+    let values = output.items.slice_mut(0u64, plan.length)
+
+    // Iterative bit-reversal permutation, with no auxiliary index allocation.
+    let j = 0u64
+    for i in 1u64..plan.length {
+        let bit = plan.length / 2u64
+        while bit > 0u64 {
+            if (j / bit) % 2u64 == 1u64 {
+                j -= bit
+                bit /= 2u64
+            } else {
+                j += bit
+                break
+            }
+        }
+        if i < j {
+            let left = values[i]
+            let right = values[j]
+            values[i] = right
+            values[j] = left
+        }
+    }
+
+    let size = 2u64
+    while size <= plan.length {
+        let half = size / 2u64
+        let stride = plan.length / size
+        let block = 0u64
+        while block < plan.length {
+            for k in 0..half {
+                let a_index = block + k
+                let b_index = a_index + half
+                let a = values[a_index]
+                let b = values[b_index]
+                let root = plan.roots[k * stride]
+                let root_im = if inverse { -root.im } else { root.im }
+                let product_re = root.re.to_f64() * b.re.to_f64() - root_im.to_f64() * b.im.to_f64()
+                let product_im = root.re.to_f64() * b.im.to_f64() + root_im.to_f64() * b.re.to_f64()
+                values[a_index] = complex_from_f64(a.re.to_f64() + product_re, a.im.to_f64() + product_im, a_index)?
+                values[b_index] = complex_from_f64(a.re.to_f64() - product_re, a.im.to_f64() - product_im, b_index)?
+            }
+            block += size
+        }
+        if size == plan.length { break }
+        size *= 2u64
+    }
+
+    if inverse {
+        let scale = plan.length.to_f64()
+        for i in 0..plan.length {
+            let value = values[i]
+            values[i] = complex_from_f64(value.re.to_f64() / scale, value.im.to_f64() / scale, i)?
+        }
+    }
+    output
+}
+
+/// Forward complex DFT, with negative exponential and no normalization.
+pub fn FftPlan.forward(plan: FftPlan, input: [Complex32]) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    transform(plan, input, false)?
+}
+
+/// Inverse complex DFT, with positive exponential and 1/N normalization.
+pub fn FftPlan.inverse(plan: FftPlan, input: [Complex32]) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    transform(plan, input, true)?
+}
+
+/// Forward real DFT. Returns N/2+1 bins, including DC and Nyquist for even N.
+pub fn FftPlan.real_forward(plan: FftPlan, input: [f32]) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    if input.len() != plan.length {
+        fail .InvalidParameter { name: "input", detail: "length must match the FFT plan" }
+    }
+    let full_input: Vec<Complex32> = Vec.with_capacity(plan.length)
+    for i in 0..plan.length {
+        if !input[i].is_finite() { fail .NonFiniteSample { at: i } }
+        full_input.push(Complex32 { re: input[i], im: 0.0f32 })
+    }
+    let full = plan.forward(full_input.view_of())?
+    let bin_count = plan.length / 2u64 + 1u64
+    let bins: Vec<Complex32> = Vec.with_capacity(bin_count)
+    for k in 0..bin_count {
+        let value = full[k]
+        let boundary = k == 0u64 || (plan.length > 1u64 && k == plan.length / 2u64)
+        bins.push(Complex32 { re: value.re, im: if boundary { 0.0f32 } else { value.im } })
+    }
+    bins
+}
+
+/// Inverse real DFT. The half-spectrum must contain exactly N/2+1 bins.
+pub fn FftPlan.real_inverse(plan: FftPlan, spectrum: [Complex32]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    let bin_count = plan.length / 2u64 + 1u64
+    if spectrum.len() != bin_count {
+        fail .InvalidParameter { name: "spectrum", detail: "length must be N/2+1" }
+    }
+    validate_complex_input(spectrum, bin_count)?
+    if spectrum[0].im != 0.0f32 {
+        fail .InvalidParameter { name: "spectrum", detail: "DC bin must be real" }
+    }
+    let half = plan.length / 2u64
+    if plan.length > 1u64 && spectrum[half].im != 0.0f32 {
+        fail .InvalidParameter { name: "spectrum", detail: "Nyquist bin must be real" }
+    }
+
+    let full = Vec.filled(plan.length, Complex32 { re: 0.0f32, im: 0.0f32 })
+    {
+        let values = full.items.slice_mut(0u64, plan.length)
+        for k in 0..bin_count { values[k] = spectrum[k] }
+        for k in 1u64..half {
+            let value = spectrum[k]
+            values[plan.length - k] = Complex32 { re: value.re, im: -value.im }
+        }
+    }
+    let time = plan.inverse(full.view_of())?
+    let output: Vec<f32> = Vec.with_capacity(plan.length)
+    for i in 0..plan.length { output.push(time[i].re) }
+    output
+}
+
+/// Convenience forward complex transform. Use FftPlan to reuse twiddle tables.
+pub fn fft(input: [Complex32]) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    let plan = FftPlan.new(input.len())?
+    plan.forward(input)?
+}
+
+/// Convenience inverse complex transform. Use FftPlan to reuse twiddle tables.
+pub fn ifft(input: [Complex32]) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    let plan = FftPlan.new(input.len())?
+    plan.inverse(input)?
+}
+
+/// Convenience forward real transform returning N/2+1 bins.
+pub fn real_fft(input: [f32]) -> Vec<Complex32> fails { bloodaudio.AudioError } {
+    let plan = FftPlan.new(input.len())?
+    plan.real_forward(input)?
+}
+
+/// Convenience inverse real transform; N is inferred from the half-spectrum.
+pub fn real_ifft(spectrum: [Complex32]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    if spectrum.is_empty() {
+        fail .InvalidParameter { name: "spectrum", detail: "must contain at least the DC bin" }
+    }
+    let length = if spectrum.len() == 1u64 {
+        1u64
+    } else {
+        let doubled = (spectrum.len() - 1u64).checked_mul(2u64) ?? 0u64
+        if doubled == 0u64 { fail .SizeOverflow { detail: "real FFT length overflows" } }
+        doubled
+    }
+    let plan = FftPlan.new(length)?
+    plan.real_inverse(spectrum)?
+}
+
+test "radix-2 complex FFT matches a direct DFT oracle" {
+    let input: Vec<Complex32> = [
+        Complex32 { re: 0.25f32, im: -0.5f32 },
+        Complex32 { re: -1.0f32, im: 0.75f32 },
+        Complex32 { re: 0.5f32, im: 0.125f32 },
+        Complex32 { re: 1.25f32, im: -0.25f32 },
+        Complex32 { re: -0.75f32, im: -0.5f32 },
+        Complex32 { re: 0.0f32, im: 1.0f32 },
+        Complex32 { re: 0.875f32, im: 0.25f32 },
+        Complex32 { re: -0.125f32, im: -0.875f32 },
+    ]
+    let plan = FftPlan.new(8u64)?
+    let actual = plan.forward(input.view_of())?
+    for k in 0..8u64 {
+        let expected_re = 0.0f64
+        let expected_im = 0.0f64
+        for n in 0..8u64 {
+            let angle = -2.0f64 * std.f64.PI * k.to_f64() * n.to_f64() / 8.0f64
+            let x = input[n]
+            expected_re += x.re.to_f64() * angle.cos() - x.im.to_f64() * angle.sin()
+            expected_im += x.re.to_f64() * angle.sin() + x.im.to_f64() * angle.cos()
+        }
+        assert (actual[k].re.to_f64() - expected_re).abs() < 0.00002f64
+        assert (actual[k].im.to_f64() - expected_im).abs() < 0.00002f64
+    }
+    let restored = plan.inverse(actual.view_of())?
+    for i in 0..8u64 {
+        assert (restored[i].re - input[i].re).abs() < 0.00001f32
+        assert (restored[i].im - input[i].im).abs() < 0.00001f32
+    }
+}
+
+test "complex FFT handles N=1 and plan reuse" {
+    let plan = FftPlan.new(1u64)?
+    let input: Vec<Complex32> = [Complex32 { re: -2.5f32, im: 0.75f32 }]
+    let first = plan.forward(input.view_of())?
+    let second = plan.forward(input.view_of())?
+    assert plan.length() == 1u64
+    assert first[0].re == -2.5f32
+    assert first[0].im == 0.75f32
+    assert second[0].re == first[0].re
+    assert second[0].im == first[0].im
+    let restored = plan.inverse(first.view_of())?
+    assert restored[0].re == input[0].re
+    assert restored[0].im == input[0].im
+    let real_spectrum = plan.real_forward([2.25f32])?
+    assert real_spectrum.len() == 1u64
+    assert real_spectrum[0].re == 2.25f32
+    assert real_spectrum[0].im == 0.0f32
+    let real_restored = plan.real_inverse(real_spectrum.view_of())?
+    assert real_restored[0] == 2.25f32
+}
+
+test "standalone complex and real convenience transforms round trip" {
+    let complex_input: Vec<Complex32> = [
+        Complex32 { re: 1.0f32, im: 0.5f32 },
+        Complex32 { re: -0.5f32, im: 0.25f32 },
+        Complex32 { re: 0.75f32, im: -1.0f32 },
+        Complex32 { re: 0.125f32, im: 0.0f32 },
+    ]
+    let complex_spectrum = fft(complex_input.view_of())?
+    let complex_restored = ifft(complex_spectrum.view_of())?
+    for i in 0..4u64 {
+        assert (complex_restored[i].re - complex_input[i].re).abs() < 0.00001f32
+        assert (complex_restored[i].im - complex_input[i].im).abs() < 0.00001f32
+    }
+    let real_input: Vec<f32> = [0.25f32, -0.5f32, 1.0f32, -0.125f32]
+    let real_spectrum = real_fft(real_input.view_of())?
+    let real_restored = real_ifft(real_spectrum.view_of())?
+    for i in 0..4u64 { assert (real_restored[i] - real_input[i]).abs() < 0.00001f32 }
+}
+
+test "real FFT impulse, DC, tone, Parseval and conjugate symmetry" {
+    let plan = FftPlan.new(8u64)?
+    let impulse: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let impulse_bins = plan.real_forward(impulse.view_of())?
+    assert impulse_bins.len() == 5u64
+    for k in 0..impulse_bins.len() {
+        assert (impulse_bins[k].re - 1.0f32).abs() < 0.000001f32
+        assert impulse_bins[k].im == 0.0f32
+    }
+
+    let dc: Vec<f32> = [0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32]
+    let dc_bins = plan.real_forward(dc.view_of())?
+    assert (dc_bins[0].re - 2.0f32).abs() < 0.000001f32
+    for k in 1u64..dc_bins.len() {
+        assert dc_bins[k].re.abs() < 0.00001f32
+        assert dc_bins[k].im.abs() < 0.00001f32
+    }
+
+    let tone: Vec<f32> = []
+    for n in 0..8u64 {
+        tone.push((2.0f64 * std.f64.PI * 2.0f64 * n.to_f64() / 8.0f64).cos().to_f32())
+    }
+    let half = plan.real_forward(tone.view_of())?
+    assert (half[2].re - 4.0f32).abs() < 0.00001f32
+    assert half[2].im.abs() < 0.00001f32
+    assert half[0].im == 0.0f32
+    assert half[4].im == 0.0f32
+    let sine: Vec<f32> = []
+    for n in 0..8u64 {
+        sine.push((2.0f64 * std.f64.PI * 2.0f64 * n.to_f64() / 8.0f64).sin().to_f32())
+    }
+    let sine_bins = plan.real_forward(sine.view_of())?
+    assert sine_bins[2].re.abs() < 0.00001f32
+    assert (sine_bins[2].im + 4.0f32).abs() < 0.00001f32
+
+    let full_input: Vec<Complex32> = Vec.with_capacity(8u64)
+    for i in 0..8u64 { full_input.push(Complex32 { re: tone[i], im: 0.0f32 }) }
+    let full = plan.forward(full_input.view_of())?
+    for k in 1u64..4u64 {
+        assert (full[k].re - full[8u64 - k].re).abs() < 0.00001f32
+        assert (full[k].im + full[8u64 - k].im).abs() < 0.00001f32
+    }
+
+    let time_energy = 0.0f64
+    for n in 0..8u64 { time_energy += tone[n].to_f64() * tone[n].to_f64() }
+    let frequency_energy = half[0].re.to_f64() * half[0].re.to_f64()
+        + half[4].re.to_f64() * half[4].re.to_f64()
+    for k in 1u64..4u64 {
+        frequency_energy += 2.0f64 * (half[k].re.to_f64() * half[k].re.to_f64() + half[k].im.to_f64() * half[k].im.to_f64())
+    }
+    assert (time_energy - frequency_energy / 8.0f64).abs() < 0.00001f64
+    let restored = plan.real_inverse(half.view_of())?
+    for n in 0..8u64 { assert (restored[n] - tone[n]).abs() < 0.00001f32 }
+}
+
+test "4096-point complex round trip stays within f32 tolerance" {
+    let length = 4096u64
+    let plan = FftPlan.new(length)?
+    let input: Vec<Complex32> = Vec.with_capacity(length)
+    for i in 0..length {
+        let angle = 2.0f64 * std.f64.PI * i.to_f64() / length.to_f64()
+        input.push(Complex32 { re: (0.5f64 * angle.sin()).to_f32(), im: (0.25f64 * (3.0f64 * angle).cos()).to_f32() })
+    }
+    let spectrum = plan.forward(input.view_of())?
+    let restored = plan.inverse(spectrum.view_of())?
+    let max_error = 0.0f32
+    for i in 0..length {
+        let real_error = (restored[i].re - input[i].re).abs()
+        let imag_error = (restored[i].im - input[i].im).abs()
+        if real_error > max_error { max_error = real_error }
+        if imag_error > max_error { max_error = imag_error }
+    }
+    assert max_error <= 0.0001f32
+}
+
+test "FFT rejects invalid lengths, mismatches and invalid real spectra" {
+    let zero = try { FftPlan.new(0u64)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    let non_power = try { FftPlan.new(6u64)?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    let too_large = try { FftPlan.new(2097152u64)?; 0u64 } catch {
+        bloodaudio.AudioError.ResourceLimit { .. } => 3u64
+        e => fail e
+    }
+    assert zero == 1u64
+    assert non_power == 2u64
+    assert too_large == 3u64
+
+    let plan = FftPlan.new(4u64)?
+    let short: Vec<Complex32> = [Complex32 { re: 1.0f32, im: 0.0f32 }]
+    let mismatch = try { plan.forward(short.view_of())?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 4u64
+        e => fail e
+    }
+    let bad_spectrum: Vec<Complex32> = [
+        Complex32 { re: 0.0f32, im: 0.0f32 },
+        Complex32 { re: 0.0f32, im: 0.0f32 },
+    ]
+    let bad_bins = try { plan.real_inverse(bad_spectrum.view_of())?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 5u64
+        e => fail e
+    }
+    let bad_dc: Vec<Complex32> = [
+        Complex32 { re: 1.0f32, im: 0.25f32 },
+        Complex32 { re: 0.0f32, im: 0.0f32 },
+        Complex32 { re: 0.0f32, im: 0.0f32 },
+    ]
+    let boundary = try { plan.real_inverse(bad_dc.view_of())?; 0u64 } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 6u64
+        e => fail e
+    }
+    assert mismatch == 4u64
+    assert bad_bins == 5u64
+    assert boundary == 6u64
+
+    let nonfinite: Vec<Complex32> = [
+        Complex32 { re: 1.0f32, im: 0.0f32 },
+        Complex32 { re: std.f32.INFINITY, im: 0.0f32 },
+        Complex32 { re: 0.0f32, im: 0.0f32 },
+        Complex32 { re: 0.0f32, im: 0.0f32 },
+    ]
+    let nonfinite_result = try { plan.forward(nonfinite.view_of())?; 0u64 } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at + 1u64
+        e => fail e
+    }
+    assert nonfinite_result == 2u64
+    let short_plan = FftPlan.new(2u64)?
+    let large_input: Vec<Complex32> = [
+        Complex32 { re: std.f32.MAX, im: 0.0f32 },
+        Complex32 { re: std.f32.MAX, im: 0.0f32 },
+    ]
+    let overflow = try { short_plan.forward(large_input.view_of())?; 0u64 } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at + 7u64
+        e => fail e
+    }
+    assert overflow == 7u64
+}
