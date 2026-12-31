@@ -1,0 +1,26 @@
+namespace probes
+
+// Capability probe: CLI wiring. `pub fn main() -> u8` is a program whose
+// return value is the process exit code. std.os.args() excludes the program
+// name. write_out targets stdout (can fail with std.sys.IoError); eprintln
+// targets stderr and cannot fail. Run: blood run probes.cli_probe -- ARGS
+//
+// Contract verified: no args -> usage on stderr, exit 2;
+// "fail" as first arg -> error on stderr, exit 1; otherwise JSON-ish line on
+// stdout, exit 0.
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: cli_probe ARGS")
+            return 2u8
+        }
+        if a[0] == "fail" {
+            std.sys.Stdio.eprintln("processing failed")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("{\"args\":1}\n")?
+        0u8
+    }
+}

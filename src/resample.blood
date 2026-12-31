@@ -1,0 +1,266 @@
+namespace bloodaudio.resample
+
+// Offline band-limited resampling (brief section 11). Windowed-sinc
+// interpolation with anti-aliasing support widening for downsampling:
+//
+//   c = min(1, target_rate / source_rate)
+//   x = j * source_rate / target_rate          (source coordinate of out j)
+//   w = c * sinc(c * (x - k)) * Hann(c * (x - k) / radius)
+//   for |c * (x - k)| <= radius
+//
+// sinc(t) = sin(pi t) / (pi t), sinc(0) = 1;
+// Hann(u) = 0.5 + 0.5 * cos(pi u).
+//
+// Weights are normalized over the full support including out-of-range taps
+// (zero extension), so constant signals keep unit gain in the interior while
+// the first/last few output frames are attenuated toward zero (documented
+// edge attenuation). Weights are computed once per output frame and reused
+// across channels; accumulation is f64 into validated f32. Output length is
+// the nearest integer to N * target / source with ties upward. This is a
+// reference algorithm, not a claim of exact AudioSig parity.
+
+/// Resampling options. Only validated knobs are exposed.
+@derive(Copy)
+pub struct ResampleOptions {
+    /// Half-support of the windowed-sinc kernel in normalized units.
+    pub radius: u64
+}
+
+pub fn bloodaudio.resample.ResampleOptions.new() -> ResampleOptions {
+    ResampleOptions { radius: 32u64 }
+}
+
+pub fn bloodaudio.resample.resample(audio: bloodaudio.AudioBuffer, target_rate: u32, options: ResampleOptions) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if target_rate == 0u32 {
+        fail .InvalidSampleRate { rate: 0u64 }
+    }
+    if options.radius == 0u64 || options.radius > 4096u64 {
+        fail .InvalidParameter { name: "radius", detail: "must be in 1..=4096" }
+    }
+    let channels = audio.spec().channels().to_u64()
+    let frames = audio.frames()
+    let source_rate = audio.spec().sample_rate()
+
+    if frames == 0u64 {
+        let empty_spec = bloodaudio.AudioSpec.new(target_rate, audio.spec().channels())?
+        return bloodaudio.AudioBuffer.zeros(empty_spec, 0u64)?
+    }
+    if target_rate == source_rate {
+        return bloodaudio.AudioBuffer.from_interleaved(audio.spec(), audio.samples().to_vec())?
+    }
+
+    // Output length: nearest integer to N * target / source, ties upward.
+    let numerator = frames.checked_mul(target_rate.to_u64()) ?? 0u64
+    let padded = numerator.checked_add(source_rate.to_u64() / 2u64) ?? 0u64
+    if numerator == 0u64 || padded == 0u64 {
+        fail .SizeOverflow { detail: "output length overflows" }
+    }
+    let out_frames = padded / source_rate.to_u64()
+
+    let src = source_rate.to_f64()
+    let tgt = target_rate.to_f64()
+    let c = if tgt < src { tgt / src } else { 1.0f64 }
+    let radius_f = options.radius.to_f64()
+    let support = radius_f / c
+    let tap_count = (2.0f64 * support).ceil().to_u64() + 1u64
+    if tap_count > 1048576u64 {
+        fail .ResourceLimit { detail: "kernel support too wide for this rate ratio" }
+    }
+    let work = out_frames.checked_mul(tap_count) ?? 0u64
+    if work == 0u64 || work > 1099511627776u64 {
+        fail .ResourceLimit { detail: "resampling work exceeds limits" }
+    }
+    let out_total = out_frames.checked_mul(channels) ?? 0u64
+    if out_total == 0u64 {
+        fail .SizeOverflow { detail: "output sample count overflows" }
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(out_total)
+    let weights: Vec<f64> = Vec.with_capacity(tap_count)
+    for j in 0..out_frames {
+        let x = j.to_f64() * src / tgt
+        let k_start = (x - support).ceil().to_i64()
+        let k_end = (x + support).floor().to_i64()
+
+        weights.clear()
+        let wsum = 0.0f64
+        let k = k_start
+        while k <= k_end {
+            let t = c * (x - k.to_f64())
+            let w = c * sinc(t) * hann(t / radius_f)
+            weights.push(w)
+            wsum += w
+            k += 1i64
+        }
+
+        for ch in 0..channels {
+            let acc = 0.0f64
+            for idx in 0..weights.len() {
+                let k = k_start + idx.to_i64()
+                if k >= 0 && k.to_u64() < frames {
+                    acc += weights[idx] * audio.samples()[k.to_u64() * channels + ch].to_f64()
+                }
+            }
+            let y = if wsum == 0.0f64 { 0.0f64 } else { acc / wsum }
+            if !y.is_finite() || y.abs() > std.f32.MAX.to_f64() {
+                fail .NonFiniteSample { at: j }
+            }
+            out.push(y.to_f32())
+        }
+    }
+
+    let spec = bloodaudio.AudioSpec.new(target_rate, audio.spec().channels())?
+    bloodaudio.AudioBuffer.from_interleaved(spec, move out)?
+}
+
+priv fn sinc(t: f64) -> f64 {
+    if t == 0.0f64 {
+        1.0f64
+    } else {
+        let a = std.f64.PI * t
+        a.sin() / a
+    }
+}
+
+priv fn hann(u: f64) -> f64 {
+    0.5f64 + 0.5f64 * (std.f64.PI * u).cos()
+}
+
+test "output length rule, empty and equal-rate paths" {
+    let spec = bloodaudio.AudioSpec.new(48000u32, 1u16)?
+    let tone = bloodaudio.signal.sine(1000.0f64, 1.0f64, 48000u32, 0.5f64, 0.0f64)?
+    let down = bloodaudio.resample.resample(tone, 24000u32, ResampleOptions.new())?
+    assert down.frames() == 24000u64
+    assert down.spec().sample_rate() == 24000u32
+    let up = bloodaudio.resample.resample(tone, 96000u32, ResampleOptions.new())?
+    assert up.frames() == 96000u64
+    let short = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 0.0f32, -1.0f32])?
+    let to_44k = bloodaudio.resample.resample(short, 44100u32, ResampleOptions.new())?
+    assert to_44k.frames() == 3u64
+    let tiny = bloodaudio.AudioBuffer.from_interleaved(spec, [0.75f32])?
+    let upsampled_tiny = bloodaudio.resample.resample(tiny, 24000u32, ResampleOptions.new())?
+    assert upsampled_tiny.frames() == 1u64
+    assert upsampled_tiny.samples()[0].is_finite()
+    let empty = bloodaudio.AudioBuffer.zeros(spec, 0u64)?
+    let empty_out = bloodaudio.resample.resample(empty, 44100u32, ResampleOptions.new())?
+    assert empty_out.frames() == 0u64
+    assert empty_out.spec().sample_rate() == 44100u32
+    let same = bloodaudio.resample.resample(tone, 48000u32, ResampleOptions.new())?
+    assert same.frames() == tone.frames()
+    for i in 0..tone.sample_count() {
+        assert same.samples()[i] == tone.samples()[i]
+    }
+}
+
+test "constant interior gain and stereo isolation" {
+    let ones_spec = bloodaudio.AudioSpec.new(48000u32, 1u16)?
+    let filled = bloodaudio.AudioBuffer.from_interleaved(ones_spec, Vec.filled(48000u64, 1.0f32))?
+    let converted = bloodaudio.resample.resample(filled, 24000u32, ResampleOptions.new())?
+    assert converted.frames() == 24000u64
+    let worst = 0.0f64
+    for j in 64u64..converted.frames() - 64u64 {
+        let error = (converted.samples()[j].to_f64() - 1.0f64).abs()
+        if error > worst {
+            worst = error
+        }
+    }
+    assert worst <= 0.001f64
+
+    let stereo_spec = bloodaudio.AudioSpec.new(48000u32, 2u16)?
+    let interleaved: Vec<f32> = Vec.new()
+    for n in 0..4800u64 {
+        let phase = (n.to_f64() * 2.0f64 * std.f64.PI * 1000.0f64 / 48000.0f64).sin()
+        interleaved.push(phase.to_f32())
+        interleaved.push(0.0f32)
+    }
+    let stereo = bloodaudio.AudioBuffer.from_interleaved(stereo_spec, move interleaved)?
+    let converted_stereo = bloodaudio.resample.resample(stereo, 24000u32, ResampleOptions.new())?
+    for j in 0..converted_stereo.frames() {
+        assert converted_stereo.samples()[j * 2u64 + 1u64] == 0.0f32
+    }
+}
+
+test "validates options and rejects pathological ratios" {
+    let tone = bloodaudio.signal.sine(1000.0f64, 0.01f64, 48000u32, 0.5f64, 0.0f64)?
+    let bad_radius = try {
+        bloodaudio.resample.resample(tone, 24000u32, ResampleOptions { radius: 0u64 })?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert bad_radius == 1u64
+    let extreme = try {
+        bloodaudio.resample.resample(tone, 1u32, ResampleOptions.new())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.ResourceLimit { .. } => 2u64
+        e => fail e
+    }
+    assert extreme == 2u64
+    let zero_rate = try {
+        bloodaudio.resample.resample(tone, 0u32, ResampleOptions.new())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidSampleRate { .. } => 3u64
+        e => fail e
+    }
+    assert zero_rate == 3u64
+}
+
+test "passband amplitude and alias suppression" {
+    let tone1k = bloodaudio.signal.sine(1000.0f64, 1.0f64, 48000u32, 0.5f64, 0.0f64)?
+    let down = bloodaudio.resample.resample(tone1k, 24000u32, ResampleOptions.new())?
+    let amp = amplitude_at(down, 1000.0f64, 2400u64, 6240u64)
+    let db = 20.0f64 * (amp / 0.5f64).log10()
+    assert db.abs() <= 0.2f64
+
+    let tone18k = bloodaudio.signal.sine(18000.0f64, 1.0f64, 48000u32, 0.5f64, 0.0f64)?
+    let mixed = bloodaudio.resample.resample(tone18k, 24000u32, ResampleOptions.new())?
+    let alias = amplitude_at(mixed, 6000.0f64, 2400u64, 6240u64)
+    let alias_db = 20.0f64 * (alias / 0.5f64).log10()
+    assert alias_db <= -40.0f64
+}
+
+test "impulse timing and varied ratio lengths" {
+    let spec = bloodaudio.AudioSpec.new(48000u32, 1u16)?
+    let samples: Vec<f32> = Vec.filled(2000u64, 0.0f32)
+    let items = samples.items.slice_mut(0, samples.len())
+    items[1000] = 1.0f32
+    let impulse = bloodaudio.AudioBuffer.from_interleaved(spec, move samples)?
+    let out = bloodaudio.resample.resample(impulse, 24000u32, ResampleOptions.new())?
+    let best = 0u64
+    let best_value = 0.0f64
+    for j in 0..out.frames() {
+        let magnitude = out.samples()[j].to_f64().abs()
+        if magnitude > best_value {
+            best_value = magnitude
+            best = j
+        }
+    }
+    let distance = if best > 500u64 { best - 500u64 } else { 500u64 - best }
+    assert distance <= 1u64
+
+    let two_to_three = bloodaudio.signal.sine(1000.0f64, 0.5f64, 24000u32, 0.5f64, 0.0f64)?
+    let up44k = bloodaudio.resample.resample(two_to_three, 44100u32, ResampleOptions.new())?
+    assert up44k.frames() == (12000u64 * 44100u64 + 12000u64) / 24000u64
+    let at44k = bloodaudio.signal.sine(1000.0f64, 0.5f64, 44100u32, 0.5f64, 0.0f64)?
+    let down16k = bloodaudio.resample.resample(at44k, 16000u32, ResampleOptions.new())?
+    assert down16k.frames() == (22050u64 * 16000u64 + 22050u64) / 44100u64
+    let at16k = bloodaudio.signal.sine(1000.0f64, 0.5f64, 16000u32, 0.5f64, 0.0f64)?
+    let up48k = bloodaudio.resample.resample(at16k, 48000u32, ResampleOptions.new())?
+    assert up48k.frames() == (8000u64 * 48000u64 + 8000u64) / 16000u64
+}
+
+priv fn amplitude_at(buffer: bloodaudio.AudioBuffer, freq_hz: f64, from: u64, to: u64) -> f64 {
+    let rate = buffer.spec().sample_rate().to_f64()
+    let count = (to - from).to_f64()
+    let re = 0.0f64
+    let im = 0.0f64
+    for j in from..to {
+        let theta = 2.0f64 * std.f64.PI * freq_hz * j.to_f64() / rate
+        re += buffer.samples()[j].to_f64() * theta.cos()
+        im += buffer.samples()[j].to_f64() * theta.sin()
+    }
+    (2.0f64 / count) * (re * re + im * im).sqrt()
+}

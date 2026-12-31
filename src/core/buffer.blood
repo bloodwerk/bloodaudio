@@ -1,0 +1,177 @@
+namespace bloodaudio
+
+/// Half-open frame interval [start, end), including empty intervals.
+/// Construct via `FrameRange.new`, which rejects end < start.
+@derive(Copy, Eq)
+pub struct FrameRange {
+    priv start: u64
+    priv end: u64
+}
+
+pub fn bloodaudio.FrameRange.new(start: u64, end: u64) -> FrameRange fails { AudioError } {
+    if end < start {
+        fail .InvalidRange { start, end, frames: 0u64 }
+    }
+    FrameRange { start, end }
+}
+
+pub fn bloodaudio.FrameRange.start(r: FrameRange) -> u64 {
+    r.start
+}
+
+pub fn bloodaudio.FrameRange.end(r: FrameRange) -> u64 {
+    r.end
+}
+
+/// Canonical audio storage: interleaved f32, frame-major, index =
+/// frame * channels + channel. Fields are private; invariants (positive
+/// sample rate, sample count divisible by channels, finite samples) are
+/// enforced by the constructors and cannot be broken afterwards.
+///
+/// Ownership: constructors take ownership of their sample storage (no
+/// hidden copies). `samples()` hands out a read-only view; functional
+/// transformations return independent owned buffers and leave inputs
+/// unchanged.
+pub struct AudioBuffer {
+    priv spec: AudioSpec
+    priv samples: Vec<f32>
+}
+
+pub fn bloodaudio.AudioBuffer.from_interleaved(spec: AudioSpec, move samples: Vec<f32>) -> AudioBuffer fails { AudioError } {
+    let channels = spec.channels().to_u64()
+    if samples.len() % channels != 0u64 {
+        fail .InvalidShape { samples: samples.len(), channels }
+    }
+    check_finite(samples)?
+    AudioBuffer { spec, samples }
+}
+
+pub fn bloodaudio.AudioBuffer.zeros(spec: AudioSpec, frames: u64) -> AudioBuffer fails { AudioError } {
+    let channels = spec.channels().to_u64()
+    let total = frames.checked_mul(channels) ?? 0u64
+    if total == 0u64 && frames != 0u64 {
+        fail .SizeOverflow { detail: "frames * channels overflows u64" }
+    }
+    let v: Vec<f32> = Vec.filled(total, 0.0f32)
+    AudioBuffer { spec, samples: v }
+}
+/// Frames are derived from the sample count; no redundant state.
+pub fn bloodaudio.AudioBuffer.frames(a: AudioBuffer) -> u64 {
+    a.samples.len() / a.spec.channels().to_u64()
+}
+
+pub fn bloodaudio.AudioBuffer.sample_count(a: AudioBuffer) -> u64 {
+    a.samples.len()
+}
+
+pub fn bloodaudio.AudioBuffer.spec(a: AudioBuffer) -> AudioSpec {
+    a.spec
+}
+
+pub fn bloodaudio.AudioBuffer.duration_seconds(a: AudioBuffer) -> f64 {
+    a.frames().to_f64() / a.spec.sample_rate().to_f64()
+}
+
+/// Read-only interleaved view of the canonical storage.
+pub fn bloodaudio.AudioBuffer.samples(a: AudioBuffer) -> [f32] {
+    a.samples.view_of()
+}
+
+pub fn bloodaudio.AudioBuffer.sample(a: AudioBuffer, frame: u64, channel: u64) -> f32 fails { AudioError } {
+    let channels = a.spec.channels().to_u64()
+    if channel >= channels {
+        fail .InvalidParameter { name: "channel", detail: "channel index out of range" }
+    }
+    let frames = a.frames()
+    if frame >= frames {
+        fail .InvalidRange { start: frame, end: frame + 1u64, frames }
+    }
+    a.samples[frame * channels + channel]
+}
+
+priv fn check_finite(samples: Vec<f32>) fails { AudioError } {
+    loop (i: u64 = 0) {
+        if i >= samples.len() { break }
+        if !samples[i].is_finite() {
+            fail .NonFiniteSample { at: i }
+        }
+        continue(i + 1)
+    }
+}
+
+test "buffer construction and invariants" {
+    let spec = AudioSpec.new(8000u32, 2u16)?
+    let samples: Vec<f32> = [0.0f32, 1.0f32, 0.5f32, -0.5f32]
+    let b = AudioBuffer.from_interleaved(spec, move samples)?
+    assert b.frames() == 2u64
+    assert b.sample_count() == 4u64
+    assert b.duration_seconds() == 0.00025f64
+    assert b.sample(0, 0)? == 0.0f32
+    assert b.sample(0, 1)? == 1.0f32
+    assert b.sample(1, 0)? == 0.5f32
+    assert b.samples().len() == 4u64
+}
+
+test "buffer rejects invalid input" {
+    let spec = AudioSpec.new(8000u32, 2u16)?
+    let odd: Vec<f32> = [0.0f32, 1.0f32, 0.5f32]
+    let shape = try {
+        let made = AudioBuffer.from_interleaved(spec, move odd)?
+        made.frames() + 1000u64
+    } catch {
+        AudioError.InvalidShape { samples, channels } => samples * 10u64 + channels
+        e => fail e
+    }
+    assert shape == 32u64
+    let bad: Vec<f32> = [0.0f32, 0.0f32 / 0.0f32]
+    let nonfinite = try {
+        let made = AudioBuffer.from_interleaved(spec, move bad)?
+        made.frames() + 1000u64
+    } catch {
+        AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert nonfinite == 1u64
+}
+
+test "zeros and empty buffers" {
+    let spec = AudioSpec.new(44100u32, 1u16)?
+    let empty = AudioBuffer.zeros(spec, 0u64)?
+    assert empty.frames() == 0u64
+    assert empty.duration_seconds() == 0.0f64
+    let z = AudioBuffer.zeros(spec, 3u64)?
+    assert z.frames() == 3u64
+    assert z.sample(2, 0)? == 0.0f32
+    let frame_oob = try {
+        z.sample(3, 0)?
+        1000u64
+    } catch {
+        AudioError.InvalidRange { end, .. } => end
+        e => fail e
+    }
+    assert frame_oob == 4u64
+    let chan_oob = try {
+        z.sample(0, 1)?
+        1000u64
+    } catch {
+        AudioError.InvalidParameter { .. } => 7u64
+        e => fail e
+    }
+    assert chan_oob == 7u64
+}
+
+test "frame range bounds" {
+    let r = FrameRange.new(2u64, 5u64)?
+    assert r.start() == 2u64
+    assert r.end() == 5u64
+    let empty = FrameRange.new(3u64, 3u64)?
+    assert empty.start() == empty.end()
+    let bad = try {
+        let made = FrameRange.new(5u64, 2u64)?
+        made.start() + 1000u64
+    } catch {
+        AudioError.InvalidRange { start, .. } => start
+        e => fail e
+    }
+    assert bad == 5u64
+}

@@ -1,0 +1,64 @@
+namespace probes
+
+// Capability probe: dynamic contiguous storage (Vec<T> 24-byte buffer),
+// indexing, slice views and byte layout helpers.
+//
+// Allocation failure behavior (recorded in docs/toolchain.md): a failed
+// allocation traps with `arena_out_of_memory`; it is not a recoverable error.
+// Call p_alloc_huge() to observe the trap (it is not run by the test suite).
+
+priv fn p_vec_alloc(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    v
+}
+
+priv fn p_vec_push(mut v: Vec<f32>, x: f32) {
+    v.push(x)
+}
+
+priv fn p_vec_index(v: Vec<f32>, i: u64) -> f32 {
+    v[i]
+}
+
+priv fn p_vec_slice(v: Vec<f32>, a: u64, b: u64) -> [f32] {
+    v.view_of()[a..b]
+}
+
+priv fn p_slice_mut(mut v: Vec<f32>, i: u64, x: f32) {
+    let items = v.items.slice_mut(0, v.len())
+    items[i] = x
+}
+
+priv fn p_alloc_huge() -> u64 {
+    let huge: Vec<u8> = Vec.with_capacity(std.u64.MAX)
+    huge.len()
+}
+
+priv fn p_bytes_le() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(0x1234u16)
+    b.push_u32_le(0x89ABCDEFu32)
+    b.push_byte(0x7Fu8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "vec storage and views" {
+    let v = Vec.new<f32>()
+    p_vec_push(mut v, 1.5f32)
+    p_vec_push(mut v, -0.25f32)
+    assert v.len() == 2u64
+    assert p_vec_index(v, 0) == 1.5f32
+    assert p_vec_slice(v, 0, 1).len() == 1u64
+    p_slice_mut(mut v, 0, 0.25f32)
+    assert v[0] == 0.25f32
+}
+
+test "little endian byte layout" {
+    let b = p_bytes_le()
+    assert b.len() == 7u64
+    assert b[0] == 0x34u8
+    assert b[1] == 0x12u8
+    assert b[2] == 0xEFu8
+    assert b[5] == 0x89u8
+    assert b[6] == 0x7Fu8
+}

@@ -1,0 +1,48 @@
+namespace bloodaudio
+
+/// Typed error taxonomy (brief section 5). Payloads carry actionable context:
+/// field names, byte offsets and sizes where known. Malformed user input never
+/// panics; it returns one of these variants.
+pub enum AudioError {
+    InvalidSampleRate { rate: u64 }
+    InvalidChannelCount { channels: u64 }
+    InvalidShape { samples: u64, channels: u64 }
+    InvalidRange { start: u64, end: u64, frames: u64 }
+    InvalidParameter { name: str, detail: str }
+    NonFiniteSample { at: u64 }
+    IncompatibleSpec { detail: str }
+    UnsupportedFormat { format: str }
+    MalformedFile { detail: str, at: u64 }
+    TruncatedFile { at: u64, need: u64 }
+    SizeOverflow { detail: str }
+    ResourceLimit { detail: str }
+    IoError { detail: str }
+    UnsupportedOperation { detail: str }
+}
+
+/// Human-readable message with the variant's context. CLI errors use this.
+pub fn bloodaudio.AudioError.message(e: AudioError) -> str {
+    match e {
+        AudioError.InvalidSampleRate { rate } => "invalid sample rate: $rate"
+        AudioError.InvalidChannelCount { channels } => "invalid channel count: $channels"
+        AudioError.InvalidShape { samples, channels } => "invalid shape: $samples samples not divisible by $channels channels"
+        AudioError.InvalidRange { start, end, frames } => "invalid range [$start, $end) for $frames frames"
+        AudioError.InvalidParameter { name, detail } => "invalid parameter $name: $detail"
+        AudioError.NonFiniteSample { at } => "nonfinite sample at index $at"
+        AudioError.IncompatibleSpec { detail } => "incompatible specs: $detail"
+        AudioError.UnsupportedFormat { format } => "unsupported format: $format"
+        AudioError.MalformedFile { detail, at } => "malformed data at byte $at: $detail"
+        AudioError.TruncatedFile { at, need } => "truncated data at byte $at: $need bytes required"
+        AudioError.SizeOverflow { detail } => "size overflow: $detail"
+        AudioError.ResourceLimit { detail } => "resource limit exceeded: $detail"
+        AudioError.IoError { detail } => "i/o error: $detail"
+        AudioError.UnsupportedOperation { detail } => "unsupported operation: $detail"
+    }
+}
+
+test "error messages carry context" {
+    let e = AudioError.InvalidSampleRate { rate: 0u64 }
+    assert e.message() == "invalid sample rate: 0"
+    let f = AudioError.MalformedFile { detail: "bad chunk", at: 42u64 }
+    assert f.message() == "malformed data at byte 42: bad chunk"
+}

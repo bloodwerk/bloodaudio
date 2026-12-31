@@ -1,0 +1,49 @@
+namespace probes
+
+// Capability probe: move/copy/borrow rules, mutable arguments, views and
+// linear destruction. Locals are mutable until borrowed (`let mut` is gone).
+// Linear values (e.g. std.test.TempDir) must be consumed on every exit path;
+// `defer` consumes them on structured exits including error paths.
+
+pub struct OwnedSamples {
+    pub data: Vec<f32>,
+}
+
+priv fn p_make(n: u64) -> OwnedSamples {
+    let data: Vec<f32> = Vec.filled(n, 0.0f32)
+    OwnedSamples { data }
+}
+
+priv fn p_borrow_len(o: OwnedSamples) -> u64 {
+    o.data.len()
+}
+
+priv fn p_move_out(o: OwnedSamples) -> u64 {
+    let OwnedSamples { data } = o
+    data.len()
+}
+
+priv fn p_mutate_at(mut o: OwnedSamples, i: u64, x: f32) {
+    let old = o.data.replace(i, x) ?? 0.0f32
+    let _ = old
+}
+
+priv fn p_build(n: u64) -> OwnedSamples {
+    let v: Vec<f32> = Vec.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        v.push(i.to_f32())
+        continue(i + 1)
+    }
+    OwnedSamples { data: v }
+}
+
+test "move and mutation" {
+    let o = p_make(3)
+    p_mutate_at(mut o, 1, 0.5f32)
+    assert o.data[1] == 0.5f32
+    assert p_borrow_len(o) == 3u64
+    assert p_move_out(OwnedSamples { data: Vec.new<f32>() }) == 0u64
+    let built = p_build(4)
+    assert built.data[3] == 3.0f32
+}

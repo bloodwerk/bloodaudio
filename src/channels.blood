@@ -1,0 +1,177 @@
+namespace bloodaudio.channels
+
+// Channel-level operations (brief section 9). Downmix uses the arithmetic
+// mean across channels with f64 accumulation; it is NOT a surround-aware
+// downmix and applies no normalization or clipping. All functions are
+// purely functional and leave inputs unchanged.
+
+/// Extracts one channel as a mono buffer.
+pub fn bloodaudio.channels.extract(audio: bloodaudio.AudioBuffer, channel_index: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let channels = audio.spec().channels().to_u64()
+    if channel_index >= channels {
+        fail .InvalidParameter { name: "channel_index", detail: "channel index out of range" }
+    }
+    let frames = audio.frames()
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for f in 0..frames {
+        out.push(audio.samples()[f * channels + channel_index])
+    }
+    let mono = bloodaudio.AudioSpec.new(audio.spec().sample_rate(), 1u16)?
+    bloodaudio.AudioBuffer.from_interleaved(mono, move out)?
+}
+
+/// Downmixes to mono by arithmetic mean across channels (f64 accumulator).
+/// Mono input yields an independent exact copy.
+pub fn bloodaudio.channels.to_mono(audio: bloodaudio.AudioBuffer) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let channels = audio.spec().channels().to_u64()
+    let frames = audio.frames()
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for f in 0..frames {
+        let sum = 0.0f64
+        for c in 0..channels {
+            sum += audio.samples()[f * channels + c].to_f64()
+        }
+        out.push((sum / channels.to_f64()).to_f32())
+    }
+    let mono = bloodaudio.AudioSpec.new(audio.spec().sample_rate(), 1u16)?
+    bloodaudio.AudioBuffer.from_interleaved(mono, move out)?
+}
+
+/// Duplicates a mono buffer into stereo frames (L = R). Rejects nonmono.
+pub fn bloodaudio.channels.mono_to_stereo(audio: bloodaudio.AudioBuffer) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if !(audio.spec().channels() == 1u16) {
+        fail .IncompatibleSpec { detail: "mono_to_stereo requires a mono input" }
+    }
+    let frames = audio.frames()
+    let out: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for f in 0..frames {
+        let x = audio.samples()[f]
+        out.push(x)
+        out.push(x)
+    }
+    let stereo = bloodaudio.AudioSpec.new(audio.spec().sample_rate(), 2u16)?
+    bloodaudio.AudioBuffer.from_interleaved(stereo, move out)?
+}
+
+/// Interleaves mono tracks into one multichannel buffer, preserving caller
+/// order (track t becomes channel t). All tracks must be mono with identical
+/// rate and length; the empty list fails.
+pub fn bloodaudio.channels.from_mono_tracks(tracks: Vec<bloodaudio.AudioBuffer>) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let .Some(first) = tracks.get_view(0u64) else {
+        fail .InvalidParameter { name: "tracks", detail: "cannot assemble zero tracks" }
+    }
+    if tracks.len() > 65535u64 {
+        fail .SizeOverflow { detail: "track count exceeds u16 channels" }
+    }
+    let rate = first.spec().sample_rate()
+    let frames = first.frames()
+    let tracks_count = tracks.len()
+    for t in tracks {
+        if !(t.spec().channels() == 1u16) {
+            fail .IncompatibleSpec { detail: "every track must be mono" }
+        }
+        if !(t.spec().sample_rate() == rate) {
+            fail .IncompatibleSpec { detail: "all tracks must share one sample rate" }
+        }
+        if !(t.frames() == frames) {
+            fail .IncompatibleSpec { detail: "all tracks must share one length" }
+        }
+    }
+    let total = frames.checked_mul(tracks_count) ?? 0u64
+    if total == 0u64 && frames != 0u64 {
+        fail .SizeOverflow { detail: "assembled sample count overflows" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for f in 0..frames {
+        for t in 0..tracks_count {
+            let .Some(track) = tracks.get_view(t) else {
+                fail .InvalidParameter { name: "tracks", detail: "track vanished" }
+            }
+            out.push(track.samples()[f])
+        }
+    }
+    let spec = bloodaudio.AudioSpec.new(rate, tracks_count.to_u16())?
+    bloodaudio.AudioBuffer.from_interleaved(spec, move out)?
+}
+
+test "extract and to_mono handle asymmetric stereo" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let samples: Vec<f32> = [1.0f32, -0.5f32, 2.0f32, 0.5f32, -1.0f32, 1.0f32]
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, samples.clone())?
+    let left = bloodaudio.channels.extract(audio, 0u64)?
+    assert left.spec().channels() == 1u16
+    assert left.sample(0, 0)? == 1.0f32
+    assert left.sample(1, 0)? == 2.0f32
+    assert left.sample(2, 0)? == -1.0f32
+    let right = bloodaudio.channels.extract(audio, 1u64)?
+    assert right.sample(0, 0)? == -0.5f32
+    assert right.sample(2, 0)? == 1.0f32
+    let mono = bloodaudio.channels.to_mono(audio)?
+    assert mono.frames() == 3u64
+    assert mono.sample(0, 0)? == 0.25f32
+    assert mono.sample(1, 0)? == 1.25f32
+    assert mono.sample(2, 0)? == 0.0f32
+    let oob = try {
+        bloodaudio.channels.extract(audio, 2u64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert oob == 1u64
+    for i in 0..audio.sample_count() {
+        assert audio.samples()[i] == samples[i]
+    }
+}
+
+test "mono_to_stereo duplicates and rejects nonmono" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let mono = bloodaudio.AudioBuffer.from_interleaved(spec, [0.5f32, -0.25f32])?
+    let stereo = bloodaudio.channels.mono_to_stereo(mono)?
+    assert stereo.frames() == 2u64
+    assert stereo.sample(0, 0)? == 0.5f32
+    assert stereo.sample(0, 1)? == 0.5f32
+    assert stereo.sample(1, 0)? == -0.25f32
+    assert stereo.sample(1, 1)? == -0.25f32
+    let stereo_spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let not_mono = bloodaudio.AudioBuffer.zeros(stereo_spec, 1u64)?
+    let rejected = try {
+        bloodaudio.channels.mono_to_stereo(not_mono)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.IncompatibleSpec { .. } => 1u64
+        e => fail e
+    }
+    assert rejected == 1u64
+}
+
+test "from_mono_tracks preserves caller order" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let a = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 2.0f32])?
+    let b = bloodaudio.AudioBuffer.from_interleaved(spec, [-1.0f32, -2.0f32])?
+    let joined = bloodaudio.channels.from_mono_tracks([a, b])?
+    assert joined.spec().channels() == 2u16
+    assert joined.sample(0, 0)? == 1.0f32
+    assert joined.sample(0, 1)? == -1.0f32
+    assert joined.sample(1, 0)? == 2.0f32
+    assert joined.sample(1, 1)? == -2.0f32
+    let long_track = bloodaudio.AudioBuffer.from_interleaved(spec, [3.0f32, 4.0f32])?
+    let short = bloodaudio.AudioBuffer.from_interleaved(spec, [5.0f32])?
+    let mismatched = try {
+        bloodaudio.channels.from_mono_tracks([long_track, short])?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.IncompatibleSpec { .. } => 1u64
+        e => fail e
+    }
+    assert mismatched == 1u64
+    let none: Vec<bloodaudio.AudioBuffer> = []
+    let empty = try {
+        bloodaudio.channels.from_mono_tracks(none)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    assert empty == 2u64
+}

@@ -1,0 +1,274 @@
+namespace bloodaudio.mix
+
+// Mixing, fades and crossfades (brief section 12). Sum accumulates in f64
+// and rejects overflow; there is no automatic normalization and no hidden
+// limiter. Linear fades use i/(L-1) for fade-in and 1-i/(L-1) for fade-out
+// over L >= 2 frames; L = 1 sets the endpoint to zero; L = 0 is a no-op
+// copy. Crossfade weights are complementary (i/(O-1)) for O >= 2 and
+// averaged for O = 1. All functions are purely functional.
+
+/// Sums buffers sample-wise. All buffers must share one spec and one frame
+/// count; the empty list fails. Nonfinite or out-of-f32-range sums fail
+/// instead of clipping.
+pub fn bloodaudio.mix.sum(buffers: Vec<bloodaudio.AudioBuffer>) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let .Some(first) = buffers.get_view(0u64) else {
+        fail .InvalidParameter { name: "buffers", detail: "cannot sum an empty list" }
+    }
+    let spec = first.spec()
+    let frames = first.frames()
+    for b in buffers {
+        if !(b.spec() == spec) {
+            fail .IncompatibleSpec { detail: "all summed buffers must share one spec" }
+        }
+        if !(b.frames() == frames) {
+            fail .IncompatibleSpec { detail: "all summed buffers must share one frame count" }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(first.sample_count())
+    for i in 0..first.sample_count() {
+        let sum = 0.0f64
+        for b in buffers {
+            sum += b.samples()[i].to_f64()
+        }
+        if !sum.is_finite() || sum.abs() > std.f32.MAX.to_f64() {
+            fail .NonFiniteSample { at: i }
+        }
+        out.push(sum.to_f32())
+    }
+    bloodaudio.AudioBuffer.from_interleaved(spec, move out)?
+}
+
+/// Linear fade-in over the first `frames` frames (i/(L-1)); the fade must
+/// fit inside the buffer.
+pub fn bloodaudio.mix.fade_in(audio: bloodaudio.AudioBuffer, frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if frames > audio.frames() {
+        fail .InvalidRange { start: 0u64, end: frames, frames: audio.frames() }
+    }
+    let channels = audio.spec().channels().to_u64()
+    let out: Vec<f32> = Vec.with_capacity(audio.sample_count())
+    for f in 0..audio.frames() {
+        let factor = if frames == 0u64 {
+            1.0f64
+        } else if f >= frames {
+            1.0f64
+        } else if frames == 1u64 {
+            0.0f64
+        } else {
+            f.to_f64() / (frames - 1u64).to_f64()
+        }
+        for c in 0..channels {
+            out.push((audio.samples()[f * channels + c].to_f64() * factor).to_f32())
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+/// Linear fade-out over the last `frames` frames (1-i/(L-1)); the fade must
+/// fit inside the buffer.
+pub fn bloodaudio.mix.fade_out(audio: bloodaudio.AudioBuffer, frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if frames > audio.frames() {
+        fail .InvalidRange { start: 0u64, end: frames, frames: audio.frames() }
+    }
+    let channels = audio.spec().channels().to_u64()
+    let out: Vec<f32> = Vec.with_capacity(audio.sample_count())
+    for f in 0..audio.frames() {
+        let remaining = audio.frames() - f
+        let factor = if frames == 0u64 {
+            1.0f64
+        } else if remaining > frames {
+            1.0f64
+        } else if frames == 1u64 {
+            0.0f64
+        } else {
+            (remaining - 1u64).to_f64() / (frames - 1u64).to_f64()
+        }
+        for c in 0..channels {
+            out.push((audio.samples()[f * channels + c].to_f64() * factor).to_f32())
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+/// Applies both fades. The fades may not overlap in v0.1: the combined
+/// lengths must fit inside the buffer.
+pub fn bloodaudio.mix.fade_edges(audio: bloodaudio.AudioBuffer, in_frames: u64, out_frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if in_frames + out_frames > audio.frames() {
+        fail .InvalidParameter { name: "fades", detail: "combined fade lengths overlap" }
+    }
+    bloodaudio.mix.fade_out(bloodaudio.mix.fade_in(audio, in_frames)?, out_frames)?
+}
+
+/// Crossfades `left` into `right` over `overlap_frames`. Both buffers must
+/// share one spec and the overlap must fit both; the output has
+/// left.frames() + right.frames() - overlap_frames frames. With overlap 0
+/// this concatenates. For O >= 2 the weights are complementary linear
+/// ramps; O = 1 averages the single overlap frame.
+pub fn bloodaudio.mix.crossfade(left: bloodaudio.AudioBuffer, right: bloodaudio.AudioBuffer, overlap_frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if !(left.spec() == right.spec()) {
+        fail .IncompatibleSpec { detail: "crossfade needs identical specs" }
+    }
+    if overlap_frames > left.frames() || overlap_frames > right.frames() {
+        fail .InvalidRange { start: 0u64, end: overlap_frames, frames: left.frames() }
+    }
+    let spec = left.spec()
+    let channels = spec.channels().to_u64()
+    let out_frames = left.frames() + right.frames() - overlap_frames
+    let out: Vec<f32> = Vec.with_capacity(out_frames * channels)
+
+    for f in 0..left.frames() - overlap_frames {
+        for c in 0..channels {
+            out.push(left.samples()[f * channels + c])
+        }
+    }
+    for i in 0..overlap_frames {
+        let weight_right = if overlap_frames == 1u64 {
+            0.5f64
+        } else {
+            i.to_f64() / (overlap_frames - 1u64).to_f64()
+        }
+        let weight_left = 1.0f64 - weight_right
+        for c in 0..channels {
+            let l = left.samples()[(left.frames() - overlap_frames + i) * channels + c].to_f64()
+            let r = right.samples()[i * channels + c].to_f64()
+            out.push((l * weight_left + r * weight_right).to_f32())
+        }
+    }
+    for f in overlap_frames..right.frames() {
+        for c in 0..channels {
+            out.push(right.samples()[f * channels + c])
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(spec, move out)?
+}
+
+test "sum accumulates without normalization and rejects overflow" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let a = bloodaudio.AudioBuffer.from_interleaved(spec, [0.5f32, -0.25f32, 1.5f32, 0.0f32])?
+    let b = bloodaudio.AudioBuffer.from_interleaved(spec, [0.25f32, 0.25f32, -0.5f32, 1.0f32])?
+    let summed = bloodaudio.mix.sum([a.clone(), b])?
+    assert summed.frames() == 2u64
+    assert summed.sample(0, 0)? == 0.75f32
+    assert summed.sample(0, 1)? == 0.0f32
+    assert summed.sample(1, 0)? == 1.0f32
+    assert summed.sample(1, 1)? == 1.0f32
+    let huge = bloodaudio.AudioBuffer.from_interleaved(spec, [2.0e38f32, 0.0f32, 0.0f32, 0.0f32])?
+    let overflow = try {
+        bloodaudio.mix.sum([huge.clone(), huge.clone()])?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert overflow == 0u64
+    let short = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 1.0f32])?
+    let mismatched = try {
+        bloodaudio.mix.sum([a.clone(), short])?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.IncompatibleSpec { .. } => 1u64
+        e => fail e
+    }
+    assert mismatched == 1u64
+}
+
+test "fade endpoints and stereo behavior" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 1.0f32, 1.0f32, 1.0f32])?
+    let faded = bloodaudio.mix.fade_in(audio, 4u64)?
+    assert faded.sample(0, 0)? == 0.0f32
+    let third = (1.0f64 / 3.0f64).to_f32()
+    assert faded.sample(1, 0)? == third
+    assert faded.sample(3, 0)? == 1.0f32
+    let out_faded = bloodaudio.mix.fade_out(audio, 4u64)?
+    assert out_faded.sample(0, 0)? == 1.0f32
+    assert out_faded.sample(3, 0)? == 0.0f32
+    assert out_faded.sample(1, 0)? == (2.0f64 / 3.0f64).to_f32()
+    assert out_faded.sample(2, 0)? == third
+    let single_in = bloodaudio.mix.fade_in(audio, 1u64)?
+    assert single_in.sample(0, 0)? == 0.0f32
+    assert single_in.sample(1, 0)? == 1.0f32
+    let single_out = bloodaudio.mix.fade_out(audio, 1u64)?
+    assert single_out.sample(3, 0)? == 0.0f32
+    assert single_out.sample(2, 0)? == 1.0f32
+    let noop = bloodaudio.mix.fade_in(audio, 0u64)?
+    assert noop.sample(0, 0)? == 1.0f32
+    let stereo_spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let stereo = bloodaudio.AudioBuffer.from_interleaved(stereo_spec, [1.0f32, -1.0f32, 1.0f32, -1.0f32])?
+    let stereo_faded = bloodaudio.mix.fade_in(stereo, 2u64)?
+    assert stereo_faded.sample(0, 0)? == 0.0f32
+    assert stereo_faded.sample(0, 1)? == 0.0f32
+    assert stereo_faded.sample(1, 0)? == 1.0f32
+    assert stereo_faded.sample(1, 1)? == -1.0f32
+    let too_long = try {
+        bloodaudio.mix.fade_in(audio, 5u64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidRange { .. } => 1u64
+        e => fail e
+    }
+    assert too_long == 1u64
+    let headroom = bloodaudio.AudioBuffer.from_interleaved(spec, [3.5f32, 3.5f32])?
+    let kept = bloodaudio.mix.fade_out(headroom, 1u64)?
+    assert kept.sample(0, 0)? == 3.5f32
+    assert kept.sample(1, 0)? == 0.0f32
+}
+
+test "fade_edges rejects overlapping fades" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 1.0f32, 1.0f32, 1.0f32])?
+    let both = bloodaudio.mix.fade_edges(audio, 2u64, 2u64)?
+    assert both.sample(0, 0)? == 0.0f32
+    assert both.sample(1, 0)? == 1.0f32
+    assert both.sample(2, 0)? == 1.0f32
+    assert both.sample(3, 0)? == 0.0f32
+    let overlapping = try {
+        bloodaudio.mix.fade_edges(audio, 3u64, 2u64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert overlapping == 1u64
+}
+
+test "crossfade length, weights and bounds" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let left = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, 1.0f32, 1.0f32, 1.0f32])?
+    let right = bloodaudio.AudioBuffer.from_interleaved(spec, [0.0f32, 0.0f32])?
+    let joined = bloodaudio.mix.crossfade(left, right, 0u64)?
+    assert joined.frames() == 6u64
+    assert joined.sample(3, 0)? == 1.0f32
+    assert joined.sample(4, 0)? == 0.0f32
+    let right3 = bloodaudio.AudioBuffer.from_interleaved(spec, [0.0f32, 0.0f32, 0.0f32])?
+    let blended = bloodaudio.mix.crossfade(left, right3, 3u64)?
+    assert blended.frames() == 4u64
+    assert blended.sample(0, 0)? == 1.0f32
+    assert blended.sample(1, 0)? == 1.0f32
+    let mid = blended.sample(2, 0)?.to_f64()
+    assert mid > 0.499f64
+    assert mid < 0.501f64
+    assert blended.sample(3, 0)? == 0.0f32
+    let single = bloodaudio.mix.crossfade(left, right, 1u64)?
+    assert single.frames() == 5u64
+    let avg = single.sample(3, 0)?.to_f64()
+    assert avg > 0.499f64
+    assert avg < 0.501f64
+    let other = bloodaudio.AudioSpec.new(16000u32, 1u16)?
+    let mismatched = bloodaudio.AudioBuffer.from_interleaved(other, [1.0f32, 1.0f32])?
+    let rejected = try {
+        bloodaudio.mix.crossfade(mismatched, right, 1u64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.IncompatibleSpec { .. } => 1u64
+        e => fail e
+    }
+    assert rejected == 1u64
+    let over = try {
+        bloodaudio.mix.crossfade(left, right, 3u64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidRange { .. } => 2u64
+        e => fail e
+    }
+    assert over == 2u64
+}

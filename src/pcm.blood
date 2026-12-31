@@ -1,0 +1,512 @@
+namespace bloodaudio.pcm
+
+// PCM decode/encode primitives (brief section 6). Canonical buffer storage
+// is interleaved f32; these functions convert between that storage and
+// little-endian encoded byte layouts:
+//
+// - U8:  unsigned, decoded as (value - 128) / 128; encoded by quantizing to
+//        [-128, 127] with scale 2^7 and adding 128.
+// - I16/I24/I32: signed little-endian, decoded as value / 2^(bits-1);
+//        I24 sign extension is exact.
+// - F32/F64: IEEE 754 little-endian; float export preserves finite headroom
+//        (no clipping); decoded floats must be finite and fit f32.
+//
+// Integer encode: value * 2^(bits-1) in f64, rounded ties away from zero,
+// saturated to the representable range; positive full scale (1.0) maps to
+// the maximum positive integer and counts as saturation. No dithering.
+//
+// Round-trip fidelity: decode(encode(x)) is not bit-exact for I32 and F64
+// because canonical storage is f32 (24-bit mantissa); integer round trips
+// are exact within the integer grid, full scale excepted.
+
+/// Integer export clipping policy (brief section 6). `Saturate` is the
+/// default: values outside [-1, 1] clamp to the representable range and are
+/// counted in the encode report. `Reject` fails with `InvalidParameter`.
+/// Float export never clips; `Reject` still guards the [-1, 1] range.
+@derive(Copy, Eq)
+pub enum ClipPolicy {
+    Saturate
+    Reject
+}
+
+/// Result of an encode: raw little-endian bytes and the number of samples
+/// that saturated (positive full scale mapping to the maximum positive
+/// integer counts as saturation; float export never saturates).
+pub struct EncodeReport {
+    pub data: Vec<u8>
+    pub saturated: u64
+}
+
+pub fn bloodaudio.pcm.encode(samples: [f32], format: bloodaudio.SampleFormat, clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    match format {
+        bloodaudio.SampleFormat.U8 => encode_u8(samples, clip)?
+        bloodaudio.SampleFormat.I16 => encode_i16(samples, clip)?
+        bloodaudio.SampleFormat.I24 => encode_i24(samples, clip)?
+        bloodaudio.SampleFormat.I32 => encode_i32(samples, clip)?
+        bloodaudio.SampleFormat.F32 => encode_f32(samples, clip)?
+        bloodaudio.SampleFormat.F64 => encode_f64(samples, clip)?
+    }
+}
+
+pub fn bloodaudio.pcm.decode(data: [u8], format: bloodaudio.SampleFormat) -> Vec<f32> fails { bloodaudio.AudioError } {
+    match format {
+        bloodaudio.SampleFormat.U8 => decode_u8(data)
+        bloodaudio.SampleFormat.I16 => decode_i16(data)?
+        bloodaudio.SampleFormat.I24 => decode_i24(data)?
+        bloodaudio.SampleFormat.I32 => decode_i32(data)?
+        bloodaudio.SampleFormat.F32 => decode_f32(data)?
+        bloodaudio.SampleFormat.F64 => decode_f64(data)?
+    }
+}
+
+pub fn bloodaudio.pcm.encode_u8(samples: [f32], clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    let b = std.bytes.Bytes.new()
+    let saturated = 0u64
+    for i in 0..samples.len() {
+        let value = quantize(samples[i].to_f64(), 128.0f64, -128.0f64, 127.0f64, clip, i)?
+        if value != (samples[i].to_f64() * 128.0f64).round() {
+            saturated += 1u64
+        }
+        b.push_byte((value + 128.0f64).to_i32().to_u8())
+    }
+    EncodeReport { data: std.bytes.Bytes.into_vec(move b), saturated }
+}
+
+pub fn bloodaudio.pcm.decode_u8(data: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        out.push(((data[i].to_f64() - 128.0f64) / 128.0f64).to_f32())
+    }
+    out
+}
+
+pub fn bloodaudio.pcm.encode_i16(samples: [f32], clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    let b = std.bytes.Bytes.new()
+    let saturated = 0u64
+    for i in 0..samples.len() {
+        let value = quantize(samples[i].to_f64(), 32768.0f64, -32768.0f64, 32767.0f64, clip, i)?
+        if value != (samples[i].to_f64() * 32768.0f64).round() {
+            saturated += 1u64
+        }
+        b.push_u16_le(value.to_i16().to_u16())
+    }
+    EncodeReport { data: std.bytes.Bytes.into_vec(move b), saturated }
+}
+
+/// Decodes little-endian signed 16-bit PCM (value / 2^15).
+pub fn bloodaudio.pcm.decode_i16(data: [u8]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    check_alignment(data, 2u64, "i16")?
+    let out: Vec<f32> = Vec.with_capacity(data.len() / 2u64)
+    for i in 0..data.len() / 2u64 {
+        let at = i * 2u64
+        let raw = data[at].to_u16() | (data[at + 1u64].to_u16() << 8)
+        out.push((raw.to_i16().to_f64() / 32768.0f64).to_f32())
+    }
+    out
+}
+
+pub fn bloodaudio.pcm.encode_i24(samples: [f32], clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    let b = std.bytes.Bytes.new()
+    let saturated = 0u64
+    for i in 0..samples.len() {
+        let value = quantize(samples[i].to_f64(), 8388608.0f64, -8388608.0f64, 8388607.0f64, clip, i)?
+        if value != (samples[i].to_f64() * 8388608.0f64).round() {
+            saturated += 1u64
+        }
+        let raw = value.to_i32().to_u32()
+        b.push_byte((raw & 0xFFu32).to_u8())
+        b.push_byte(((raw >> 8) & 0xFFu32).to_u8())
+        b.push_byte(((raw >> 16) & 0xFFu32).to_u8())
+    }
+    EncodeReport { data: std.bytes.Bytes.into_vec(move b), saturated }
+}
+
+/// Decodes little-endian signed 24-bit PCM (value / 2^23) with exact sign
+/// extension.
+pub fn bloodaudio.pcm.decode_i24(data: [u8]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    check_alignment(data, 3u64, "i24")?
+    let out: Vec<f32> = Vec.with_capacity(data.len() / 3u64)
+    for i in 0..data.len() / 3u64 {
+        let at = i * 3u64
+        let raw = data[at].to_u32() | (data[at + 1u64].to_u32() << 8) | (data[at + 2u64].to_u32() << 16)
+        let signed = (raw << 8).to_i32() >> 8
+        out.push((signed.to_f64() / 8388608.0f64).to_f32())
+    }
+    out
+}
+
+pub fn bloodaudio.pcm.encode_i32(samples: [f32], clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    let b = std.bytes.Bytes.new()
+    let saturated = 0u64
+    for i in 0..samples.len() {
+        let value = quantize(samples[i].to_f64(), 2147483648.0f64, -2147483648.0f64, 2147483647.0f64, clip, i)?
+        if value != (samples[i].to_f64() * 2147483648.0f64).round() {
+            saturated += 1u64
+        }
+        b.push_u32_le(value.to_i32().to_u32())
+    }
+    EncodeReport { data: std.bytes.Bytes.into_vec(move b), saturated }
+}
+
+/// Decodes little-endian signed 32-bit PCM (value / 2^31). The canonical
+/// f32 storage keeps 24 bits of mantissa, so round trips are not bit-exact.
+pub fn bloodaudio.pcm.decode_i32(data: [u8]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    check_alignment(data, 4u64, "i32")?
+    let out: Vec<f32> = Vec.with_capacity(data.len() / 4u64)
+    for i in 0..data.len() / 4u64 {
+        let at = i * 4u64
+        let raw = data[at].to_u32()
+            | (data[at + 1u64].to_u32() << 8)
+            | (data[at + 2u64].to_u32() << 16)
+            | (data[at + 3u64].to_u32() << 24)
+        out.push((raw.to_i32().to_f64() / 2147483648.0f64).to_f32())
+    }
+    out
+}
+
+/// Encodes IEEE 754 single-precision floats little-endian. Finite headroom
+/// outside [-1, 1] is preserved; nonfinite samples are rejected.
+pub fn bloodaudio.pcm.encode_f32(samples: [f32], clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..samples.len() {
+        let x = samples[i]
+        if !x.is_finite() {
+            fail .NonFiniteSample { at: i }
+        }
+        if clip is .Reject && (x.to_f64() < -1.0f64 || x.to_f64() > 1.0f64) {
+            fail .InvalidParameter { name: "sample", detail: "value outside [-1, 1] at index $i" }
+        }
+        b.push_u32_le(x.to_bits())
+    }
+    EncodeReport { data: std.bytes.Bytes.into_vec(move b), saturated: 0u64 }
+}
+
+/// Decodes little-endian IEEE 754 single-precision floats. Nonfinite
+/// payloads (NaN, infinity) are rejected.
+pub fn bloodaudio.pcm.decode_f32(data: [u8]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    check_alignment(data, 4u64, "f32")?
+    let out: Vec<f32> = Vec.with_capacity(data.len() / 4u64)
+    for i in 0..data.len() / 4u64 {
+        let at = i * 4u64
+        let raw = data[at].to_u32()
+            | (data[at + 1u64].to_u32() << 8)
+            | (data[at + 2u64].to_u32() << 16)
+            | (data[at + 3u64].to_u32() << 24)
+        let value = f32.from_bits(raw)
+        if !value.is_finite() {
+            fail .NonFiniteSample { at: i }
+        }
+        out.push(value)
+    }
+    out
+}
+
+/// Encodes IEEE 754 double-precision floats little-endian. The canonical
+/// f32 samples widen losslessly; finite headroom is preserved.
+pub fn bloodaudio.pcm.encode_f64(samples: [f32], clip: ClipPolicy) -> EncodeReport fails { bloodaudio.AudioError } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..samples.len() {
+        let x = samples[i].to_f64()
+        if !x.is_finite() {
+            fail .NonFiniteSample { at: i }
+        }
+        if clip is .Reject && (x < -1.0f64 || x > 1.0f64) {
+            fail .InvalidParameter { name: "sample", detail: "value outside [-1, 1] at index $i" }
+        }
+        b.push_u64_le(x.to_bits())
+    }
+    EncodeReport { data: std.bytes.Bytes.into_vec(move b), saturated: 0u64 }
+}
+
+/// Decodes little-endian IEEE 754 double-precision floats. Nonfinite values
+/// and values that overflow f32 canonical storage are rejected.
+pub fn bloodaudio.pcm.decode_f64(data: [u8]) -> Vec<f32> fails { bloodaudio.AudioError } {
+    check_alignment(data, 8u64, "f64")?
+    let out: Vec<f32> = Vec.with_capacity(data.len() / 8u64)
+    for i in 0..data.len() / 8u64 {
+        let at = i * 8u64
+        let raw = data[at].to_u64()
+            | (data[at + 1u64].to_u64() << 8)
+            | (data[at + 2u64].to_u64() << 16)
+            | (data[at + 3u64].to_u64() << 24)
+            | (data[at + 4u64].to_u64() << 32)
+            | (data[at + 5u64].to_u64() << 40)
+            | (data[at + 6u64].to_u64() << 48)
+            | (data[at + 7u64].to_u64() << 56)
+        let value = f64.from_bits(raw)
+        if !value.is_finite() || value.abs() > std.f32.MAX.to_f64() {
+            fail .NonFiniteSample { at: i }
+        }
+        out.push(value.to_f32())
+    }
+    out
+}
+
+priv fn quantize(x: f64, scale: f64, min: f64, max: f64, clip: ClipPolicy, at: u64) -> f64 fails { bloodaudio.AudioError } {
+    if !x.is_finite() {
+        fail .NonFiniteSample { at }
+    }
+    if clip is .Reject && (x < -1.0f64 || x > 1.0f64) {
+        fail .InvalidParameter { name: "sample", detail: "value outside [-1, 1] at index $at" }
+    }
+    let rounded = (x * scale).round()
+    if rounded > max {
+        max
+    } else if rounded < min {
+        min
+    } else {
+        rounded
+    }
+}
+
+priv fn check_alignment(data: [u8], width: u64, format: str) fails { bloodaudio.AudioError } {
+    if data.len() % width != 0u64 {
+        fail .MalformedFile { detail: "$format payload length must be a multiple of $width", at: data.len() }
+    }
+}
+
+test "i16 encode scaling, rounding and saturation" {
+    let samples: Vec<f32> = [0.0f32, 0.5f32, -0.5f32, 1.0f32, -1.0f32]
+    let report = encode_i16(samples.view_of(), ClipPolicy.Saturate)?
+    assert report.data.len() == 10u64
+    assert report.saturated == 1u64
+    let values = decode_i16(report.data.view_of())?
+    assert values[0] == 0.0f32
+    assert values[1] == 0.5f32
+    assert values[2] == -0.5f32
+    assert values[3] == 32767.0f32 / 32768.0f32
+    assert values[4] == -1.0f32
+}
+
+test "i16 ties round away from zero and endianness" {
+    let up: Vec<f32> = [1.5f32 / 32768.0f32]
+    let r = encode_i16(up.view_of(), ClipPolicy.Saturate)?
+    let v = decode_i16(r.data.view_of())?
+    assert v[0] == 2.0f32 / 32768.0f32
+    let down: Vec<f32> = [-1.5f32 / 32768.0f32]
+    let r2 = encode_i16(down.view_of(), ClipPolicy.Saturate)?
+    let v2 = decode_i16(r2.data.view_of())?
+    assert v2[0] == -2.0f32 / 32768.0f32
+    let one_lsb: Vec<f32> = [2.0f32 / 32768.0f32]
+    let bytes = encode_i16(one_lsb.view_of(), ClipPolicy.Saturate)?
+    assert bytes.data[0] == 0x02u8
+    assert bytes.data[1] == 0x00u8
+}
+
+test "i16 min and max integer levels" {
+    let min_sample: Vec<f32> = [-1.0f32]
+    let r = encode_i16(min_sample.view_of(), ClipPolicy.Saturate)?
+    assert r.data[0] == 0x00u8
+    assert r.data[1] == 0x80u8
+    let zero: Vec<f32> = [0.0f32]
+    let z = encode_i16(zero.view_of(), ClipPolicy.Saturate)?
+    assert z.data[0] == 0x00u8
+    assert z.data[1] == 0x00u8
+    let over: Vec<f32> = [1.5f32, -1.5f32]
+    let s = encode_i16(over.view_of(), ClipPolicy.Saturate)?
+    assert s.saturated == 2u64
+    let back = decode_i16(s.data.view_of())?
+    assert back[0] == 32767.0f32 / 32768.0f32
+    assert back[1] == -1.0f32
+}
+
+test "u8 bias mapping and saturation" {
+    let samples: Vec<f32> = [-1.0f32, 0.0f32, 1.0f32]
+    let r = encode_u8(samples.view_of(), ClipPolicy.Saturate)?
+    assert r.data[0] == 0x00u8
+    assert r.data[1] == 0x80u8
+    assert r.data[2] == 0xFFu8
+    assert r.saturated == 1u64
+    let back = decode_u8(r.data.view_of())
+    assert back[0] == -1.0f32
+    assert back[1] == 0.0f32
+    assert back[2] == 127.0f32 / 128.0f32
+    let tie: Vec<f32> = [0.5f32 / 128.0f32]
+    let t = encode_u8(tie.view_of(), ClipPolicy.Saturate)?
+    assert t.data[0] == 0x81u8
+}
+
+test "i24 sign extension and endianness" {
+    let min_sample: Vec<f32> = [-1.0f32]
+    let r = encode_i24(min_sample.view_of(), ClipPolicy.Saturate)?
+    assert r.data[0] == 0x00u8
+    assert r.data[1] == 0x00u8
+    assert r.data[2] == 0x80u8
+    let back = decode_i24(r.data.view_of())?
+    assert back[0] == -1.0f32
+    let pattern: Vec<f32> = [66051.0f32 / 8388608.0f32]
+    let p = encode_i24(pattern.view_of(), ClipPolicy.Saturate)?
+    assert p.data[0] == 0x03u8
+    assert p.data[1] == 0x02u8
+    assert p.data[2] == 0x01u8
+    let max_sample: Vec<f32> = [8388607.0f32 / 8388608.0f32]
+    let m = encode_i24(max_sample.view_of(), ClipPolicy.Saturate)?
+    assert m.data[0] == 0xFFu8
+    assert m.data[1] == 0xFFu8
+    assert m.data[2] == 0x7Fu8
+    let negatives = decode_i24([0xFFu8, 0xFFu8, 0xFFu8])?
+    assert negatives[0] == -1.0f32 / 8388608.0f32
+}
+
+test "i32 levels and endianness" {
+    let min_sample: Vec<f32> = [-1.0f32]
+    let r = encode_i32(min_sample.view_of(), ClipPolicy.Saturate)?
+    assert r.data[0] == 0x00u8
+    assert r.data[1] == 0x00u8
+    assert r.data[2] == 0x00u8
+    assert r.data[3] == 0x80u8
+    let back = decode_i32(r.data.view_of())?
+    assert back[0] == -1.0f32
+    let pattern: Vec<f32> = [16711935.0f32 / 2147483648.0f32]
+    let p = encode_i32(pattern.view_of(), ClipPolicy.Saturate)?
+    assert p.data[0] == 0xFFu8
+    assert p.data[1] == 0x00u8
+    assert p.data[2] == 0xFFu8
+    assert p.data[3] == 0x00u8
+    let tie: Vec<f32> = [1.5f32 / 2147483648.0f32]
+    let t = encode_i32(tie.view_of(), ClipPolicy.Saturate)?
+    let tv = decode_i32(t.data.view_of())?
+    assert tv[0] == 2.0f32 / 2147483648.0f32
+    let over: Vec<f32> = [1.5f32]
+    let s = encode_i32(over.view_of(), ClipPolicy.Saturate)?
+    assert s.saturated == 1u64
+}
+
+test "f32 and f64 float export preserves headroom" {
+    let samples: Vec<f32> = [3.5f32, -0.25f32]
+    let r32 = encode_f32(samples.view_of(), ClipPolicy.Saturate)?
+    assert r32.saturated == 0u64
+    let back32 = decode_f32(r32.data.view_of())?
+    assert back32[0] == 3.5f32
+    assert back32[1] == -0.25f32
+    let r64 = encode_f64(samples.view_of(), ClipPolicy.Saturate)?
+    let back64 = decode_f64(r64.data.view_of())?
+    assert back64[0] == 3.5f32
+    assert back64[1] == -0.25f32
+    let rejected = try {
+        encode_f32(samples.view_of(), ClipPolicy.Reject)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert rejected == 1u64
+}
+
+test "float decode rejects nonfinite and f64 overflow" {
+    let nan32: Vec<u8> = [0x00u8, 0x00u8, 0xC0u8, 0x7Fu8]
+    let nan_result = try {
+        decode_f32(nan32.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert nan_result == 0u64
+    let huge64: Vec<u8> = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xF0u8, 0x7Fu8
+    ]
+    let huge_result = try {
+        decode_f64(huge64.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert huge_result == 0u64
+    let bad64: Vec<u8> = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xEFu8, 0x7Fu8
+    ]
+    let overflow_result = try {
+        decode_f64(bad64.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert overflow_result == 0u64
+}
+
+test "reject clip mode and nonfinite rejection on integer export" {
+    let over: Vec<f32> = [1.5f32]
+    let rejected = try {
+        encode_i16(over.view_of(), ClipPolicy.Reject)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert rejected == 1u64
+    let bad: Vec<f32> = [0.0f32 / 0.0f32]
+    let nonfinite = try {
+        encode_i16(bad.view_of(), ClipPolicy.Saturate)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert nonfinite == 0u64
+}
+
+test "decode rejects unaligned payloads" {
+    let odd: Vec<u8> = [0u8, 1u8, 2u8]
+    let result = try {
+        decode_i16(odd.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.MalformedFile { at, .. } => at
+        e => fail e
+    }
+    assert result == 3u64
+    let odd24: Vec<u8> = [0u8, 1u8]
+    let result24 = try {
+        decode_i24(odd24.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.MalformedFile { at, .. } => at
+        e => fail e
+    }
+    assert result24 == 2u64
+    let odd32: Vec<u8> = [0u8, 1u8, 2u8]
+    let result32 = try {
+        decode_i32(odd32.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.MalformedFile { at, .. } => at
+        e => fail e
+    }
+    assert result32 == 3u64
+    let odd64: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let result64 = try {
+        decode_f64(odd64.view_of())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.MalformedFile { at, .. } => at
+        e => fail e
+    }
+    assert result64 == 7u64
+}
+
+test "dispatch matches per-format primitives" {
+    let samples: Vec<f32> = [0.25f32, -0.75f32]
+    let via = encode(samples.view_of(), bloodaudio.SampleFormat.I24, ClipPolicy.Saturate)?
+    let direct = encode_i24(samples.view_of(), ClipPolicy.Saturate)?
+    assert via.data.len() == direct.data.len()
+    for i in 0..via.data.len() {
+        assert via.data[i] == direct.data[i]
+    }
+    let back = decode(via.data.view_of(), bloodaudio.SampleFormat.I24)?
+    let direct_back = decode_i24(via.data.view_of())?
+    for i in 0..back.len() {
+        assert back[i] == direct_back[i]
+    }
+}
+
+test "empty payloads round trip" {
+    let none: Vec<f32> = []
+    let r = encode(none.view_of(), bloodaudio.SampleFormat.I32, ClipPolicy.Saturate)?
+    assert r.data.is_empty()
+    assert r.saturated == 0u64
+    let back = decode(r.data.view_of(), bloodaudio.SampleFormat.I32)?
+    assert back.is_empty()
+}

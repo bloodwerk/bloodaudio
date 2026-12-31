@@ -1,0 +1,41 @@
+namespace probes
+
+// Capability probe: typed errors. `fails { E }` plus `?` propagates,
+// `try { .. } catch { E { .. } => .. }` recovers, `??` gives a fallback.
+// Uncaught failures exit 1 from built programs; test blocks need no fails row.
+
+pub enum ProbeError {
+    BadInput { field: str },
+    Malformed { at: u64 },
+    Unsupported { format: u16 },
+}
+
+priv fn p_fail_propagation(x: u64) -> u64 fails { ProbeError } {
+    if x == 0 {
+        fail .BadInput { field: "x" }
+    }
+    let y = p_inner(x)?
+    y
+}
+
+priv fn p_inner(x: u64) -> u64 fails { ProbeError } {
+    if x > 100 {
+        fail .Malformed { at: x }
+    }
+    x * 2u64
+}
+
+priv fn p_catch(x: u64) -> u64 {
+    let r = try { p_fail_propagation(x)? } catch {
+        ProbeError.BadInput { .. } => 0u64
+        ProbeError.Malformed { at } => at
+        ProbeError.Unsupported { .. } => 999u64
+    }
+    r
+}
+
+test "typed error propagation and catch" {
+    assert p_catch(0) == 0u64
+    assert p_catch(5) == 10u64
+    assert p_catch(101) == 101u64
+}

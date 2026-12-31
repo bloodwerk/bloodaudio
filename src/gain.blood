@@ -1,0 +1,136 @@
+namespace bloodaudio.gain
+
+// Gain and level operations (brief section 10). Linear gain is finite and
+// nonnegative; dB conversion is 10^(dB/20). Nonfinite factors and results
+// (including f32 overflow from gain) are rejected with typed errors. Finite
+// headroom outside [-1, 1] is preserved; nothing is silently clipped.
+// All functions are purely functional.
+
+priv fn max_f32() -> f64 {
+    std.f32.MAX.to_f64()
+}
+
+/// Multiplies every sample by `linear_factor` (f64 accumulation).
+pub fn bloodaudio.gain.apply(audio: bloodaudio.AudioBuffer, linear_factor: f64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if !linear_factor.is_finite() || linear_factor < 0.0f64 {
+        fail .InvalidParameter { name: "linear_factor", detail: "must be finite and nonnegative" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(audio.sample_count())
+    for i in 0..audio.sample_count() {
+        let y = audio.samples()[i].to_f64() * linear_factor
+        if !y.is_finite() || y.abs() > max_f32() {
+            fail .NonFiniteSample { at: i }
+        }
+        out.push(y.to_f32())
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+/// Multiplies every sample by 10^(db/20).
+pub fn bloodaudio.gain.apply_db(audio: bloodaudio.AudioBuffer, db: f64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if !db.is_finite() {
+        fail .InvalidParameter { name: "db", detail: "must be finite" }
+    }
+    let factor = 10.0f64.pow(db / 20.0f64)
+    if !factor.is_finite() {
+        fail .InvalidParameter { name: "db", detail: "gain factor overflows" }
+    }
+    bloodaudio.gain.apply(audio, factor)?
+}
+
+/// Clamps every sample into the finite ordered interval [min, max].
+pub fn bloodaudio.gain.clip(audio: bloodaudio.AudioBuffer, min: f64 = -1.0f64, max: f64 = 1.0f64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if !min.is_finite() || !max.is_finite() || min > max {
+        fail .InvalidParameter { name: "bounds", detail: "must be finite and ordered (min <= max)" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(audio.sample_count())
+    for i in 0..audio.sample_count() {
+        let x = audio.samples()[i].to_f64()
+        let y = if x < min {
+            min
+        } else if x > max {
+            max
+        } else {
+            x
+        }
+        out.push(y.to_f32())
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+/// Scales so the peak sample sits at `target_dbfs` (<= 0 dBFS, finite).
+/// Silence (peak 0) is returned as an independent unchanged copy.
+pub fn bloodaudio.gain.peak_normalize(audio: bloodaudio.AudioBuffer, target_dbfs: f64 = -1.0f64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if !target_dbfs.is_finite() || target_dbfs > 0.0f64 {
+        fail .InvalidParameter { name: "target_dbfs", detail: "must be finite and <= 0" }
+    }
+    let peak = bloodaudio.analysis.peak(audio)
+    if peak == 0.0f64 {
+        bloodaudio.AudioBuffer.from_interleaved(audio.spec(), audio.samples().to_vec())?
+    } else {
+        let target = 10.0f64.pow(target_dbfs / 20.0f64)
+        bloodaudio.gain.apply(audio, target / peak)?
+    }
+}
+
+test "linear and db gain" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [0.5f32, -0.25f32])?
+    let louder = bloodaudio.gain.apply(audio, 2.0f64)?
+    assert louder.sample(0, 0)? == 1.0f32
+    assert louder.sample(1, 0)? == -0.5f32
+    let six_db = bloodaudio.gain.apply_db(audio, 6.020599913279624f64)?
+    let level = six_db.sample(0, 0)?.to_f64()
+    assert level > 0.9999f64
+    assert level <= 1.0001f64
+    let negative = try {
+        bloodaudio.gain.apply(audio, -1.0f64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert negative == 1u64
+    let overflow = try {
+        bloodaudio.gain.apply(audio, 1.0e300f64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert overflow == 0u64
+    assert audio.sample(0, 0)? == 0.5f32
+}
+
+test "clip bounds and peak normalization" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, [1.5f32, -2.0f32, 0.25f32])?
+    let clamped = bloodaudio.gain.clip(audio)?
+    assert clamped.sample(0, 0)? == 1.0f32
+    assert clamped.sample(1, 0)? == -1.0f32
+    assert clamped.sample(2, 0)? == 0.25f32
+    let bad_bounds = try {
+        bloodaudio.gain.clip(audio, 1.0f64, -1.0f64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert bad_bounds == 1u64
+    let normalized = bloodaudio.gain.peak_normalize(audio, -6.020599913279624f64)?
+    let peak = bloodaudio.analysis.peak(normalized)
+    assert peak > 0.4999f64
+    assert peak <= 0.5f64
+    let silence = bloodaudio.AudioBuffer.zeros(spec, 4u64)?
+    let unchanged = bloodaudio.gain.peak_normalize(silence, -1.0f64)?
+    assert unchanged.frames() == 4u64
+    assert unchanged.sample(3, 0)? == 0.0f32
+    let bad_target = try {
+        bloodaudio.gain.peak_normalize(audio, 3.0f64)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    assert bad_target == 2u64
+}

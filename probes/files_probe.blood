@@ -1,0 +1,42 @@
+namespace probes
+
+// Capability probe: binary file I/O. Whole-file reads/writes via
+// std.sys.Fs, bounded in-memory parsing via std.bytes.Reader (Option =
+// EOF), atomic writes via std.fs_ops.write_atomic, linear TempDir with
+// defer-based consumption.
+
+priv fn p_read_write(path: str, data: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, data.to_vec())?
+    let bytes = std.sys.Fs.read(path)?
+    bytes
+}
+
+priv fn p_reader_parse(bytes: [u8]) -> Option<u32> {
+    let r = std.bytes.Reader.new(bytes)
+    let a = r.u16_le()?
+    let b = r.u16_le()?
+    if a == 0u16 { return .None }
+    .Some((a.to_u32() << 16) | b.to_u32())
+}
+
+test "binary file roundtrip" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("bloodaudio-probes")?
+        let p = std.path.join(d.path(), "x.bin")
+        defer d.close_quiet()
+        let data: Vec<u8> = [0u8, 1u8, 255u8, 128u8]
+        let got = p_read_write(p, data)?
+        assert got.len() == 4u64
+        assert got[2] == 255u8
+    }
+}
+
+test "reader EOF and skip" {
+    let r = std.bytes.Reader.new([1u8, 2u8, 3u8, 4u8])
+    assert r.u16_le() == .Some(0x0201u16)
+    assert r.skip(1) == .Some(())
+    assert r.u8() == .Some(4u8)
+    assert r.u8() == .None
+    assert p_reader_parse([0u8, 0u8, 1u8, 0u8]) == .None
+    assert p_reader_parse([1u8, 0u8, 2u8, 0u8]) == .Some(65538u32)
+}

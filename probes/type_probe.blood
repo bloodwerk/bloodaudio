@@ -1,0 +1,26 @@
+namespace probes
+
+// Capability probe: user-type companion ("method") syntax and private
+// member visibility across files of one namespace (see
+// type_probe_helper.blood, whose priv free functions are called here by
+// their short names).
+
+@derive(Copy) priv struct Pt {
+    priv x: f64
+    priv y: f64
+}
+
+priv fn Pt.new(x: f64, y: f64) -> Pt {
+    Pt { x, y }
+}
+
+priv fn Pt.norm(p: Pt) -> f64 {
+    (p.x * p.x + p.y * p.y).sqrt()
+}
+
+test "user type method call" {
+    let p = Pt.new(3.0f64, 4.0f64)
+    assert p.norm() == 5.0f64
+    assert sum_xy(p) == 7.0f64
+    assert moved_x(p, 1.0f64).norm() == 4.123105625617661f64
+}

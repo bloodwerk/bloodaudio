@@ -1,0 +1,616 @@
+namespace bloodaudio.wav
+
+// RIFF/WAVE audio I/O (brief section 7).
+//
+// Read side: little-endian RIFF/WAVE, format tag 1 PCM (8/16/24/32 bits) and
+// tag 3 IEEE float (32/64 bits). Arbitrary legal chunk order is supported by
+// locating fmt and data anywhere; unknown chunks are skipped and odd-size
+// chunk padding is honored. Duplicate fmt or data chunks are rejected
+// (documented MVP policy). RIFX (big-endian), RF64 and extensible
+// (tag 0xFFFE) and compressed formats are rejected explicitly with
+// UnsupportedFormat. Parsing is bounded and offset-checked; the reader
+// refuses files larger than `max_decoded_bytes` before reading them and
+// decoded sample storage before allocating it.
+//
+// Write side: canonical RIFF/WAVE layout (fmt, fact for float formats,
+// data). Float writes include a fact chunk with the frame count. All
+// validation completes before the output file is touched; writes go through
+// std.sys.Fs.write_atomic (sibling temp file plus rename), so readers see
+// either the old contents or the complete new contents.
+
+/// Read limits. `ReadOptions.new()` is the documented default: 256 MiB
+/// bounds both the file bytes read and the decoded sample bytes allocated.
+@derive(Copy)
+pub struct ReadOptions {
+    pub max_decoded_bytes: u64
+}
+
+pub fn bloodaudio.wav.ReadOptions.new() -> ReadOptions {
+    ReadOptions { max_decoded_bytes: 268435456u64 }
+}
+
+/// Options for WAV writing. `WriteOptions.new()` is the documented default:
+/// PCM16 with saturating integer export.
+@derive(Copy)
+pub struct WriteOptions {
+    pub format: bloodaudio.SampleFormat
+    pub clip: bloodaudio.pcm.ClipPolicy
+}
+
+pub fn bloodaudio.wav.WriteOptions.new() -> WriteOptions {
+    WriteOptions {
+        format: bloodaudio.SampleFormat.I16
+        clip: bloodaudio.pcm.ClipPolicy.Saturate
+    }
+}
+
+/// What a write actually produced: frames written and samples that
+/// saturated during integer quantization.
+@derive(Copy)
+pub struct WriteReport {
+    pub frames: u64
+    pub saturated: u64
+}
+
+pub fn bloodaudio.wav.decode(data: [u8], options: ReadOptions) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    if data.len() < 12u64 {
+        fail .TruncatedFile { at: data.len(), need: 12u64 }
+    }
+    if id_is(data, 0u64, "RIFX") {
+        fail .UnsupportedFormat { format: "RIFX (big-endian RIFF)" }
+    }
+    if id_is(data, 0u64, "RF64") {
+        fail .UnsupportedFormat { format: "RF64" }
+    }
+    if !id_is(data, 0u64, "RIFF") {
+        fail .MalformedFile { detail: "missing RIFF magic", at: 0u64 }
+    }
+    if !id_is(data, 8u64, "WAVE") {
+        fail .MalformedFile { detail: "missing WAVE form type", at: 8u64 }
+    }
+    let extent_end = u32_at(data, 4u64).to_u64() + 8u64
+    if extent_end > data.len() {
+        fail .TruncatedFile { at: data.len(), need: extent_end }
+    }
+
+    let fmt = 0u64
+    let fmt_seen = false
+    let data_at = 0u64
+    let data_size = 0u64
+    let data_seen = false
+    let pos = 12u64
+    while pos + 8u64 <= extent_end {
+        let size = u32_at(data, pos + 4u64).to_u64()
+        let payload_at = pos + 8u64
+        let payload_end = payload_at + size
+        if payload_end > extent_end {
+            fail .TruncatedFile { at: extent_end, need: payload_end }
+        }
+        if id_is(data, pos, "fmt ") {
+            if fmt_seen {
+                fail .MalformedFile { detail: "duplicate fmt chunk", at: pos }
+            }
+            fmt_seen = true
+            fmt = payload_at
+            if size < 16u64 {
+                fail .MalformedFile { detail: "fmt chunk smaller than 16 bytes", at: pos }
+            }
+        } else if id_is(data, pos, "data") {
+            if data_seen {
+                fail .MalformedFile { detail: "duplicate data chunk", at: pos }
+            }
+            data_seen = true
+            data_at = payload_at
+            data_size = size
+        }
+        let next = payload_end + size % 2u64
+        if next > extent_end {
+            fail .TruncatedFile { at: extent_end, need: next }
+        }
+        pos = next
+    }
+
+    if !fmt_seen {
+        fail .MalformedFile { detail: "missing fmt chunk", at: 12u64 }
+    }
+    if !data_seen {
+        fail .MalformedFile { detail: "missing data chunk", at: 12u64 }
+    }
+
+    let format_tag = u16_at(data, fmt)
+    if format_tag == 0xFFFEu16 {
+        fail .UnsupportedFormat { format: "WAVE_FORMAT_EXTENSIBLE" }
+    }
+    if !(format_tag == 1u16 || format_tag == 3u16) {
+        fail .UnsupportedFormat { format: "format tag $format_tag" }
+    }
+    let channels = u16_at(data, fmt + 2u64)
+    let sample_rate = u32_at(data, fmt + 4u64)
+    let byte_rate = u32_at(data, fmt + 8u64)
+    let block_align = u16_at(data, fmt + 12u64)
+    let bits = u16_at(data, fmt + 14u64)
+    let format = wav_format(format_tag, bits)?
+
+    let spec = bloodaudio.AudioSpec.new(sample_rate, channels)?
+    let width = format.byte_width()
+    let want_align = channels.to_u64() * width
+    if block_align.to_u64() != want_align {
+        fail .MalformedFile { detail: "block align $block_align does not match $want_align", at: fmt + 12u64 }
+    }
+    if byte_rate.to_u64() != sample_rate.to_u64() * want_align {
+        fail .MalformedFile { detail: "byte rate $byte_rate inconsistent", at: fmt + 8u64 }
+    }
+    if data_size % want_align != 0u64 {
+        fail .MalformedFile { detail: "data size $data_size not divisible by block align $want_align", at: data_at }
+    }
+
+    let frames = data_size / want_align
+    let total = frames * channels.to_u64()
+    let decoded_bytes = total.checked_mul(4u64) ?? 0u64
+    if decoded_bytes == 0u64 && total != 0u64 {
+        fail .SizeOverflow { detail: "decoded sample bytes overflow" }
+    }
+    if decoded_bytes > options.max_decoded_bytes {
+        fail .ResourceLimit { detail: "decoded samples exceed max_decoded_bytes" }
+    }
+
+    let payload = data[data_at..data_at + data_size]
+    let samples = bloodaudio.pcm.decode(payload, format)?
+    bloodaudio.AudioBuffer.from_interleaved(spec, move samples)?
+}
+
+pub fn bloodaudio.wav.encode(buffer: bloodaudio.AudioBuffer, options: WriteOptions) -> Vec<u8> fails { bloodaudio.AudioError } {
+    let report = encode_inner(buffer, options)?
+    report.data
+}
+
+pub fn bloodaudio.wav.read(path: str, options: ReadOptions) -> bloodaudio.AudioBuffer needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    let stat: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(st) = stat else {
+        fail .IoError { detail: "cannot stat $path" }
+    }
+    if st.len > options.max_decoded_bytes {
+        fail .ResourceLimit { detail: "$path exceeds max_decoded_bytes" }
+    }
+    let raw: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(path, options.max_decoded_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = raw else {
+        fail .IoError { detail: "cannot read $path" }
+    }
+    bloodaudio.wav.decode(bytes.view_of(), options)?
+}
+
+/// Writes a buffer to `path` as a WAV file and reports what was written.
+/// All validation completes before the file is touched; the replacement is
+/// atomic (sibling temp file plus rename).
+pub fn bloodaudio.wav.write(path: str, buffer: bloodaudio.AudioBuffer, options: WriteOptions) -> WriteReport needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    let report = encode_inner(buffer, options)?
+    let written = try {
+        std.sys.Fs.write_atomic(path, report.data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !written {
+        fail .IoError { detail: "failed to write $path" }
+    }
+    WriteReport { frames: buffer.frames(), saturated: report.saturated }
+}
+
+priv fn wav_format(format_tag: u16, bits: u16) -> bloodaudio.SampleFormat fails { bloodaudio.AudioError } {
+    if format_tag == 1u16 {
+        if bits == 8u16 {
+            return bloodaudio.SampleFormat.U8
+        }
+        if bits == 16u16 {
+            return bloodaudio.SampleFormat.I16
+        }
+        if bits == 24u16 {
+            return bloodaudio.SampleFormat.I24
+        }
+        if bits == 32u16 {
+            return bloodaudio.SampleFormat.I32
+        }
+        fail .UnsupportedFormat { format: "PCM with $bits bits per sample" }
+    }
+    if bits == 32u16 {
+        return bloodaudio.SampleFormat.F32
+    }
+    if bits == 64u16 {
+        return bloodaudio.SampleFormat.F64
+    }
+    fail .UnsupportedFormat { format: "IEEE float with $bits bits per sample" }
+}
+
+priv struct EncodeResult {
+    pub data: Vec<u8>
+    pub saturated: u64
+}
+
+priv fn encode_inner(buffer: bloodaudio.AudioBuffer, options: WriteOptions) -> EncodeResult fails { bloodaudio.AudioError } {
+    let spec = buffer.spec()
+    let channels = spec.channels()
+    let frames = buffer.frames()
+    let width = options.format.byte_width()
+    let block_align = channels.to_u64() * width
+    let data_len = frames.checked_mul(block_align) ?? 0u64
+    if data_len == 0u64 && frames != 0u64 {
+        fail .SizeOverflow { detail: "data size overflows" }
+    }
+    let byte_rate = spec.sample_rate().to_u64() * block_align
+    if byte_rate > 4294967295u64 {
+        fail .SizeOverflow { detail: "byte rate exceeds 32-bit field" }
+    }
+    if frames > 4294967295u64 {
+        fail .SizeOverflow { detail: "frame count exceeds RIFF 32-bit capacity" }
+    }
+    let pad = data_len % 2u64
+    let fact_size = if options.format.is_float() { 12u64 } else { 0u64 }
+    let riff_size = 4u64 + 24u64 + fact_size + 8u64 + data_len + pad
+    if riff_size > 4294967295u64 {
+        fail .SizeOverflow { detail: "WAV stream exceeds RIFF 32-bit size capacity" }
+    }
+
+    let report = bloodaudio.pcm.encode(buffer.samples(), options.format, options.clip)?
+    let format_tag = if options.format.is_float() { 3u16 } else { 1u16 }
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size.to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(format_tag)
+    b.push_u16_le(channels)
+    b.push_u32_le(spec.sample_rate())
+    b.push_u32_le(byte_rate.to_u32())
+    b.push_u16_le(block_align.to_u16())
+    b.push_u16_le(options.format.bits().to_u16())
+    if options.format.is_float() {
+        b.push_str("fact")
+        b.push_u32_le(4u32)
+        b.push_u32_le(frames.to_u32())
+    }
+    b.push_str("data")
+    b.push_u32_le(data_len.to_u32())
+    b.push_bytes(report.data.view_of())
+    if pad == 1u64 {
+        b.push_byte(0u8)
+    }
+    EncodeResult {
+        data: std.bytes.Bytes.into_vec(move b)
+        saturated: report.saturated
+    }
+}
+
+priv fn id_is(data: [u8], at: u64, want: str) -> bool {
+    if at + 4u64 > data.len() {
+        return false
+    }
+    let ok = true
+    for i in 0..4u64 {
+        if data[at + i] != want.byte(i) {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn u16_at(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1u64].to_u16() << 8)
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8)
+        | (data[at + 2u64].to_u32() << 16)
+        | (data[at + 3u64].to_u32() << 24)
+}
+
+// ---------------------------------------------------------------------------
+// Tests and the deterministic malformed fixture corpus (brief section 7).
+// Fixtures are built byte-by-byte in code, so the corpus is fully
+// deterministic; reference/generate_fixtures.py materializes equivalent
+// files for external cross-checks (milestone M6).
+// ---------------------------------------------------------------------------
+
+priv fn t_chunk(id: str, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(id)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    if payload.len() % 2u64 == 1u64 {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_fmt_payload(tag: u16, channels: u16, rate: u32, block_align: u16, bits: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(tag)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le((rate.to_u64() * block_align.to_u64()).to_u32())
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_riff(chunks: [Vec<u8>]) -> Vec<u8> {
+    let inner = 4u64
+    for c in chunks {
+        inner += c.len()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(inner.to_u32())
+    b.push_str("WAVE")
+    for c in chunks {
+        b.push_bytes(c)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_is_truncated(data: [u8]) -> bool fails { bloodaudio.AudioError } {
+    try {
+        let made = bloodaudio.wav.decode(data, bloodaudio.wav.ReadOptions.new())?
+        let _ = made.frames()
+        false
+    } catch {
+        bloodaudio.AudioError.TruncatedFile { .. } => true
+        e => fail e
+    }
+}
+
+priv fn t_is_malformed(data: [u8]) -> bool fails { bloodaudio.AudioError } {
+    try {
+        let made = bloodaudio.wav.decode(data, bloodaudio.wav.ReadOptions.new())?
+        let _ = made.frames()
+        false
+    } catch {
+        bloodaudio.AudioError.MalformedFile { .. } => true
+        e => fail e
+    }
+}
+
+priv fn t_is_unsupported(data: [u8]) -> bool fails { bloodaudio.AudioError } {
+    try {
+        let made = bloodaudio.wav.decode(data, bloodaudio.wav.ReadOptions.new())?
+        let _ = made.frames()
+        false
+    } catch {
+        bloodaudio.AudioError.UnsupportedFormat { .. } => true
+        e => fail e
+    }
+}
+
+test "wav roundtrip all six encodings" {
+    let samples: Vec<f32> = [0.0f32, 0.5f32, -0.5f32, 0.25f32, -0.25f32, 0.0f32]
+    let formats: Vec<bloodaudio.SampleFormat> = [
+        bloodaudio.SampleFormat.U8, bloodaudio.SampleFormat.I16, bloodaudio.SampleFormat.I24,
+        bloodaudio.SampleFormat.I32, bloodaudio.SampleFormat.F32, bloodaudio.SampleFormat.F64
+    ]
+    for f in formats {
+        let spec = bloodaudio.AudioSpec.new(44100u32, 2u16)?
+        let buffer = bloodaudio.AudioBuffer.from_interleaved(spec, samples.clone())?
+        let bytes = bloodaudio.wav.encode(buffer, WriteOptions { format: f, clip: bloodaudio.pcm.ClipPolicy.Saturate })?
+        let back = bloodaudio.wav.decode(bytes, ReadOptions.new())?
+        assert back.spec() == buffer.spec()
+        assert back.frames() == buffer.frames()
+        for i in 0..samples.len() {
+            assert back.samples()[i] == samples[i]
+        }
+    }
+}
+
+test "zero frames, unknown chunks and odd u8 payload" {
+    let fmt = t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 1u16, 8u16))
+    let empty = t_riff([fmt.clone(), t_chunk("data", [])])
+    let b = bloodaudio.wav.decode(empty, ReadOptions.new())?
+    assert b.frames() == 0u64
+
+    let payload: Vec<u8> = [0u8, 128u8, 255u8]
+    let odd = t_riff([fmt.clone(), t_chunk("data", payload)])
+    let with_pad = bloodaudio.wav.decode(odd, ReadOptions.new())?
+    assert with_pad.frames() == 3u64
+    assert with_pad.samples()[2] == 127.0f32 / 128.0f32
+
+    let junk: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let ordered = t_riff([
+        t_chunk("data", payload),
+        t_chunk("JUNK", junk),
+        fmt
+    ])
+    let reordered = bloodaudio.wav.decode(ordered, ReadOptions.new())?
+    assert reordered.frames() == 3u64
+}
+
+test "extended fmt is accepted" {
+    let fmt = t_fmt_payload(1u16, 1u16, 8000u32, 2u16, 16u16)
+    fmt.push_u16_le(0u16)
+    let payload: Vec<u8> = [0x00u8, 0x40u8]
+    let file = t_riff([t_chunk("fmt ", fmt), t_chunk("data", payload)])
+    let b = bloodaudio.wav.decode(file, ReadOptions.new())?
+    assert b.frames() == 1u64
+    assert b.samples()[0] == 0.5f32
+}
+
+test "truncated corpus is rejected safely" {
+    let fmt = t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 2u16, 16u16))
+    let short_header: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8]
+    assert t_is_truncated(short_header)?
+
+    let payload: Vec<u8> = [0x00u8, 0x40u8]
+    let full = t_riff([fmt.clone(), t_chunk("data", payload)])
+    assert t_is_truncated(full.view_of()[0..full.len() - 1u64])?
+
+    let no_pad_payload: Vec<u8> = [0x00u8, 0x80u8, 0xFFu8]
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le((4u64 + fmt.len() + 8u64 + 3u64).to_u32())
+    b.push_str("WAVE")
+    b.push_bytes(fmt)
+    b.push_str("data")
+    b.push_u32_le(3u32)
+    b.push_bytes(no_pad_payload)
+    let missing_pad = std.bytes.Bytes.into_vec(move b)
+    assert t_is_truncated(missing_pad)?
+
+    let big = std.bytes.Bytes.new()
+    big.push_str("RIFF")
+    big.push_u32_le(4000000000u32)
+    big.push_str("WAVE")
+    let oversized = std.bytes.Bytes.into_vec(move big)
+    assert t_is_truncated(oversized)?
+}
+
+test "inconsistent fmt and data are rejected safely" {
+    let payload: Vec<u8> = [0x00u8, 0x40u8]
+    let bad_align = t_riff([
+        t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 4u16, 16u16)),
+        t_chunk("data", payload)
+    ])
+    assert t_is_malformed(bad_align)?
+
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(8000u32)
+    b.push_u32_le(9999u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    let bad_rate = t_riff([
+        t_chunk("fmt ", std.bytes.Bytes.into_vec(move b)),
+        t_chunk("data", payload)
+    ])
+    assert t_is_malformed(bad_rate)?
+
+    let ragged: Vec<u8> = [0x00u8, 0x40u8, 0x01u8]
+    let ragged_data = t_riff([
+        t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 2u16, 16u16)),
+        t_chunk("data", ragged)
+    ])
+    assert t_is_malformed(ragged_data)?
+
+    let fmt = t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 2u16, 16u16))
+    let dup_fmt = t_riff([fmt.clone(), fmt.clone(), t_chunk("data", payload)])
+    assert t_is_malformed(dup_fmt)?
+
+    let data = t_chunk("data", payload)
+    let dup_data = t_riff([fmt.clone(), data.clone(), data])
+    assert t_is_malformed(dup_data)?
+
+    let missing_data = t_riff([fmt])
+    assert t_is_malformed(missing_data)?
+
+    let missing_fmt = t_riff([t_chunk("data", payload)])
+    assert t_is_malformed(missing_fmt)?
+}
+
+test "unsupported containers and tags are rejected explicitly" {
+    let payload: Vec<u8> = [0x00u8, 0x40u8]
+    let adpcm = t_riff([
+        t_chunk("fmt ", t_fmt_payload(2u16, 1u16, 8000u32, 2u16, 4u16)),
+        t_chunk("data", payload)
+    ])
+    assert t_is_unsupported(adpcm)?
+
+    let extensible = t_riff([
+        t_chunk("fmt ", t_fmt_payload(0xFFFEu16, 1u16, 8000u32, 2u16, 16u16)),
+        t_chunk("data", payload)
+    ])
+    assert t_is_unsupported(extensible)?
+
+    let rifx = std.bytes.Bytes.new()
+    rifx.push_str("RIFX")
+    rifx.push_u32_le(4u32)
+    rifx.push_str("WAVE")
+    assert t_is_unsupported(std.bytes.Bytes.into_vec(move rifx))?
+
+    let rf64 = std.bytes.Bytes.new()
+    rf64.push_str("RF64")
+    rf64.push_u32_le(4u32)
+    rf64.push_str("WAVE")
+    assert t_is_unsupported(std.bytes.Bytes.into_vec(move rf64))?
+
+    let bad_bits = t_riff([
+        t_chunk("fmt ", t_fmt_payload(1u16, 1u16, 8000u32, 3u16, 12u16)),
+        t_chunk("data", [0u8, 0u8, 0u8])
+    ])
+    assert t_is_unsupported(bad_bits)?
+}
+
+test "nonfinite float payloads are rejected" {
+    let nan: Vec<u8> = [0x00u8, 0x00u8, 0xC0u8, 0x7Fu8]
+    let file = t_riff([
+        t_chunk("fmt ", t_fmt_payload(3u16, 1u16, 8000u32, 4u16, 32u16)),
+        t_chunk("data", nan)
+    ])
+    let result = try {
+        bloodaudio.wav.decode(file, ReadOptions.new())?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.NonFiniteSample { at } => at
+        e => fail e
+    }
+    assert result == 0u64
+}
+
+test "decoded bytes limit is enforced" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let buffer = bloodaudio.AudioBuffer.zeros(spec, 10u64)?
+    let bytes = bloodaudio.wav.encode(buffer, WriteOptions.new())?
+    let tight = ReadOptions { max_decoded_bytes: 16u64 }
+    let result = try {
+        bloodaudio.wav.decode(bytes, tight)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.ResourceLimit { .. } => 1u64
+        e => fail e
+    }
+    assert result == 1u64
+}
+
+test "float writes carry a fact chunk" {
+    let spec = bloodaudio.AudioSpec.new(48000u32, 1u16)?
+    let buffer = bloodaudio.AudioBuffer.zeros(spec, 5u64)?
+    let bytes = bloodaudio.wav.encode(buffer, WriteOptions { format: bloodaudio.SampleFormat.F32, clip: bloodaudio.pcm.ClipPolicy.Saturate })?
+    assert id_is(bytes, 36u64, "fact")
+    assert id_is(bytes, 48u64, "data")
+    let back = bloodaudio.wav.decode(bytes, ReadOptions.new())?
+    assert back.frames() == 5u64
+}
+
+test "write reports saturation and reads back atomically" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("bloodaudio-wav")?
+        let path = std.path.join(d.path(), "tone.wav")
+        defer d.close_quiet()
+        let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+        let samples: Vec<f32> = [1.5f32, -0.5f32, 0.5f32, 0.0f32]
+        let buffer = bloodaudio.AudioBuffer.from_interleaved(spec, samples.clone())?
+        let report = bloodaudio.wav.write(path, buffer, WriteOptions.new())?
+        assert report.frames == 2u64
+        assert report.saturated == 1u64
+        let back = bloodaudio.wav.read(path, ReadOptions.new())?
+        assert back.frames() == 2u64
+        assert back.samples()[0] == 32767.0f32 / 32768.0f32
+        assert back.samples()[3] == 0.0f32
+    }
+}
+
+test "encode leaves input unchanged" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+    let samples: Vec<f32> = [0.5f32, -0.5f32]
+    let buffer = bloodaudio.AudioBuffer.from_interleaved(spec, move samples)?
+    let before = buffer.sample(0, 0)?
+    let bytes = bloodaudio.wav.encode(buffer, WriteOptions { format: bloodaudio.SampleFormat.I24, clip: bloodaudio.pcm.ClipPolicy.Reject })?
+    assert bytes.len() > 0u64
+    assert buffer.sample(0, 0)? == before
+}

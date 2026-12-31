@@ -1,0 +1,37 @@
+namespace probes.matrix
+
+// M2 cross-check: writes a deterministic ramp as WAV files in each PCM
+// encoding so an independent decoder (reference/read_wav.py, Python stdlib
+// `wave`) can validate the container and payload layout. Usage:
+//   blood run probes.matrix.main -- OUTPUT_DIR
+
+pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let dir = if a.len() > 0u64 { a[0] } else { "." }
+        let samples: Vec<f32> = Vec.new()
+        for n in 0..100u64 {
+            let x = ((n % 50u64).to_f64() - 25.0f64) / 25.0f64 * 0.8f64
+            samples.push(x.to_f32())
+        }
+        let spec = bloodaudio.AudioSpec.new(8000u32, 1u16)?
+        let buffer = bloodaudio.AudioBuffer.from_interleaved(spec, move samples)?
+        let formats: Vec<str> = ["u8", "i16", "i24", "i32"]
+        let kinds: Vec<bloodaudio.SampleFormat> = [
+            bloodaudio.SampleFormat.U8
+            bloodaudio.SampleFormat.I16
+            bloodaudio.SampleFormat.I24
+            bloodaudio.SampleFormat.I32
+        ]
+        for i in 0..formats.len() {
+            let path = std.path.join(dir, "ramp-${formats[i]}.wav")
+            let options = bloodaudio.wav.WriteOptions {
+                format: kinds[i]
+                clip: bloodaudio.pcm.ClipPolicy.Saturate
+            }
+            let report = bloodaudio.wav.write(path, buffer, options)?
+            std.sys.Stdio.write_out("$path ${report.frames} frames\n")?
+        }
+        0u8
+    }
+}

@@ -1,0 +1,34 @@
+namespace bloodaudio.examples
+
+// The public API example from brief section 13, translated to verified
+// Blood syntax. Self-contained: it generates both segments instead of
+// reading an external speech file. Run:
+//   blood run bloodaudio.examples.main -- OUTPUT.wav
+
+pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let path = if a.len() > 0u64 { a[0] } else { "example-output.wav" }
+
+        // let tone = audio.signal.sine(440, 2.0, 24000, amplitude=0.5)
+        let tone = bloodaudio.signal.sine(440.0f64, 2.0f64, 24000u32, 0.5f64, 0.0f64)?
+
+        // let speech = audio.read("speech.wav")  (generated stand-in at 48 kHz)
+        let speech = bloodaudio.signal.sine(220.0f64, 1.0f64, 48000u32, 0.25f64, 0.0f64)?
+
+        // let mono = audio.channels.to_mono(speech)
+        let stereo = bloodaudio.channels.mono_to_stereo(speech)?
+        let mono = bloodaudio.channels.to_mono(stereo)?
+
+        // let converted = audio.resample(mono, 24000)
+        let converted = bloodaudio.resample.resample(mono, 24000u32, bloodaudio.resample.ResampleOptions.new())?
+
+        // let output = audio.buffer.concat([tone, converted])
+        let output = bloodaudio.buffer.concat([tone, converted])?
+
+        // audio.write("output.wav", output)
+        let report = bloodaudio.wav.write(path, output, bloodaudio.wav.WriteOptions.new())?
+        std.sys.Stdio.write_out("wrote ${report.frames} frames to $path\n")?
+        0u8
+    }
+}

@@ -1,0 +1,63 @@
+namespace probes
+
+// Capability probe: scalar math is provided as built-in methods on f32/f64.
+// There is no std math module; `blood map --sig 'std.*'` exposes no sin/cos/sqrt.
+
+priv fn p_sqrt(x: f64) -> f64 { x.sqrt() }
+priv fn p_sin(x: f64) -> f64 { x.sin() }
+priv fn p_cos(x: f64) -> f64 { x.cos() }
+priv fn p_tan(x: f64) -> f64 { x.tan() }
+priv fn p_ln(x: f64) -> f64 { x.ln() }
+priv fn p_log10(x: f64) -> f64 { x.log10() }
+priv fn p_exp(x: f64) -> f64 { x.exp() }
+priv fn p_pow(x: f64, y: f64) -> f64 { x.pow(y) }
+priv fn p_floor(x: f64) -> f64 { x.floor() }
+priv fn p_ceil(x: f64) -> f64 { x.ceil() }
+priv fn p_round(x: f64) -> f64 { x.round() }
+priv fn p_trunc(x: f64) -> f64 { x.trunc() }
+priv fn p_abs(x: f64) -> f64 { x.abs() }
+priv fn p_min(x: f64, y: f64) -> f64 { x.min(y) }
+priv fn p_max(x: f64, y: f64) -> f64 { x.max(y) }
+priv fn p_is_nan(x: f64) -> bool { x.is_nan() }
+priv fn p_is_finite(x: f64) -> bool { x.is_finite() }
+priv fn p_is_infinite(x: f64) -> bool { x.is_infinite() }
+priv fn p_sqrt_f32(x: f32) -> f32 { x.sqrt() }
+priv fn p_sin_f32(x: f32) -> f32 { x.sin() }
+priv fn p_pi() -> f64 { std.f64.PI }
+
+test "math semantics" {
+    assert p_sqrt(4.0f64) == 2.0f64
+    assert p_sin(std.f64.PI / 2.0f64) == 1.0f64
+    assert p_cos(0.0f64) == 1.0f64
+    assert p_log10(1000.0f64) == 3.0f64
+    assert p_ln(1.0f64) == 0.0f64
+    assert p_exp(0.0f64) == 1.0f64
+    assert p_pow(2.0f64, 10.0f64) == 1024.0f64
+    assert p_floor(-1.5f64) == -2.0f64
+    assert p_ceil(-1.5f64) == -1.0f64
+    assert p_trunc(-1.5f64) == -1.0f64
+    assert p_abs(-2.5f64) == 2.5f64
+    assert p_min(1.0f64, 2.0f64) == 1.0f64
+    assert p_max(1.0f64, 2.0f64) == 2.0f64
+    assert p_is_nan(0.0f64 / 0.0f64) == true
+    assert p_is_finite(1.0f64) == true
+    assert p_is_infinite(1.0f64 / 0.0f64) == true
+    assert p_sqrt_f32(9.0f32) == 3.0f32
+}
+
+test "inverse trig methods" {
+    let half = (0.5f64).asin()
+    assert half > 0.52f64
+    assert half < 0.53f64
+    assert (1.0f64).acos() == 0.0f64
+    assert (1.0f64).atan() > 0.78f64
+    assert (1.0f64).atan2(1.0f64) > 0.78f64
+}
+
+test "round ties away from zero" {
+    assert p_round(0.5f64) == 1.0f64
+    assert p_round(-0.5f64) == -1.0f64
+    assert p_round(1.5f64) == 2.0f64
+    assert p_round(2.5f64) == 3.0f64
+    assert p_round(0.4f64) == 0.0f64
+}

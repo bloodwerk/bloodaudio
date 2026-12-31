@@ -1,0 +1,34 @@
+namespace consumer
+
+// Minimal independent downstream consumer of the bloodaudio library
+// (acceptance: the library is importable and usable from a separate Blood
+// package). Flow: generate -> write -> read -> resample -> concat -> write,
+// then verify the final file through the library. Writes into a temporary
+// directory. Run: blood run consumer.main
+
+pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodaudio-consumer")?
+        defer dir.close_quiet()
+
+        let tone = bloodaudio.signal.sine(440.0f64, 0.25f64, 24000u32, 0.5f64, 0.0f64)?
+        let first = std.path.join(dir.path(), "tone.wav")
+        bloodaudio.wav.write(first, tone, bloodaudio.wav.WriteOptions.new())?
+
+        let read_back = bloodaudio.wav.read(first, bloodaudio.wav.ReadOptions.new())?
+        let converted = bloodaudio.resample.resample(read_back, 48000u32, bloodaudio.resample.ResampleOptions.new())?
+        let joined = bloodaudio.buffer.concat([converted.clone(), converted])?
+        let second = std.path.join(dir.path(), "joined.wav")
+        let report = bloodaudio.wav.write(second, joined, bloodaudio.wav.WriteOptions.new())?
+
+        let final = bloodaudio.wav.read(second, bloodaudio.wav.ReadOptions.new())?
+        if !(final.frames() == 24000u64) {
+            return 1u8
+        }
+        if !(final.spec().sample_rate() == 48000u32) {
+            return 1u8
+        }
+        std.sys.Stdio.write_out("consumer ok: ${report.frames} frames at ${final.spec().sample_rate()} Hz\n")?
+        0u8
+    }
+}

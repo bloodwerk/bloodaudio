@@ -1,0 +1,13 @@
+namespace probes
+
+// Cross-file access to Pt's private fields: plain reads and construction
+// are allowed for code in the same package and namespace, even from a
+// different file than the one declaring the struct.
+
+priv fn sum_xy(p: Pt) -> f64 {
+    p.x + p.y
+}
+
+priv fn moved_x(p: Pt, x: f64) -> Pt {
+    Pt { x, y: p.y }
+}

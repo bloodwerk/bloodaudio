@@ -1,0 +1,171 @@
+namespace bloodaudio.buffer
+
+// Buffer-level transformations (brief section 9). All functions are purely
+// functional: they return independent owned buffers and leave their inputs
+// unchanged. Frame intervals are half-open [start, end); concatenation
+// requires identical specs and one checked total allocation.
+
+/// Extracts frames [range.start, range.end) into a new buffer. Empty
+/// intervals are valid; out-of-bounds or inverted ranges fail.
+pub fn bloodaudio.buffer.slice(audio: bloodaudio.AudioBuffer, range: bloodaudio.FrameRange) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let frames = audio.frames()
+    let start = range.start()
+    let end = range.end()
+    if end > frames {
+        fail .InvalidRange { start, end, frames }
+    }
+    let channels = audio.spec().channels().to_u64()
+    let count = (end - start) * channels
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for f in start..end {
+        for c in 0..channels {
+            out.push(audio.samples()[f * channels + c])
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+/// Concatenates buffers in order. All buffers must share one spec; the
+/// empty list fails because the output spec would be unknown. The output is
+/// built in one allocation with checked totals.
+pub fn bloodaudio.buffer.concat(buffers: Vec<bloodaudio.AudioBuffer>) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let .Some(first) = buffers.get_view(0u64) else {
+        fail .InvalidParameter { name: "buffers", detail: "cannot concat an empty list" }
+    }
+    let spec = first.spec()
+    let total_frames = 0u64
+    for b in buffers {
+        if !(b.spec() == spec) {
+            fail .IncompatibleSpec { detail: "all concatenated buffers must share one spec" }
+        }
+        total_frames += b.frames()
+    }
+    let channels = spec.channels().to_u64()
+    let total = total_frames.checked_mul(channels) ?? 0u64
+    if total == 0u64 && total_frames != 0u64 {
+        fail .SizeOverflow { detail: "concatenated sample count overflows" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for b in buffers {
+        for i in 0..b.sample_count() {
+            out.push(b.samples()[i])
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(spec, move out)?
+}
+
+/// Zero-pads `before_frames` frames in front and `after_frames` frames at
+/// the end.
+pub fn bloodaudio.buffer.pad(audio: bloodaudio.AudioBuffer, before_frames: u64, after_frames: u64) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let channels = audio.spec().channels().to_u64()
+    let frames = audio.frames()
+    let total_frames = before_frames.checked_add(frames) ?? std.u64.MAX
+    let total_frames2 = total_frames.checked_add(after_frames) ?? std.u64.MAX
+    let total = total_frames2.checked_mul(channels) ?? 0u64
+    if total == 0u64 && total_frames2 != 0u64 {
+        fail .SizeOverflow { detail: "padded sample count overflows" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for i in 0..before_frames * channels {
+        out.push(0.0f32)
+    }
+    for i in 0..audio.sample_count() {
+        out.push(audio.samples()[i])
+    }
+    for i in 0..after_frames * channels {
+        out.push(0.0f32)
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+/// Reverses frame order (interleaved channels stay grouped in their frames).
+pub fn bloodaudio.buffer.reverse(audio: bloodaudio.AudioBuffer) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    let channels = audio.spec().channels().to_u64()
+    let frames = audio.frames()
+    let out: Vec<f32> = Vec.with_capacity(audio.sample_count())
+    for f in 0..frames {
+        let source = (frames - 1u64 - f) * channels
+        for c in 0..channels {
+            out.push(audio.samples()[source + c])
+        }
+    }
+    bloodaudio.AudioBuffer.from_interleaved(audio.spec(), move out)?
+}
+
+test "slice half-open bounds and empty ranges" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let samples: Vec<f32> = [1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32]
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, samples.clone())?
+    let mid = bloodaudio.buffer.slice(audio, bloodaudio.FrameRange.new(1u64, 3u64)?)?
+    assert mid.frames() == 2u64
+    assert mid.sample(0, 0)? == 2.0f32
+    assert mid.sample(0, 1)? == -2.0f32
+    assert mid.sample(1, 0)? == 3.0f32
+    let empty = bloodaudio.buffer.slice(audio, bloodaudio.FrameRange.new(2u64, 2u64)?)?
+    assert empty.frames() == 0u64
+    let oob = try {
+        bloodaudio.buffer.slice(audio, bloodaudio.FrameRange.new(0u64, 4u64)?)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidRange { .. } => 1u64
+        e => fail e
+    }
+    assert oob == 1u64
+    for i in 0..audio.sample_count() {
+        assert audio.samples()[i] == samples[i]
+    }
+}
+
+test "concat requires identical specs and preserves order" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let a = bloodaudio.AudioBuffer.from_interleaved(spec, [1.0f32, -1.0f32])?
+    let b = bloodaudio.AudioBuffer.from_interleaved(spec, [2.0f32, -2.0f32, 3.0f32, -3.0f32])?
+    let joined = bloodaudio.buffer.concat([a, b])?
+    assert joined.frames() == 3u64
+    assert joined.sample(0, 0)? == 1.0f32
+    assert joined.sample(1, 1)? == -2.0f32
+    assert joined.sample(2, 0)? == 3.0f32
+    let other = bloodaudio.AudioSpec.new(16000u32, 2u16)?
+    let c = bloodaudio.AudioBuffer.from_interleaved(other, [9.0f32, 9.0f32])?
+    let d = bloodaudio.AudioBuffer.from_interleaved(spec, [7.0f32, 7.0f32])?
+    let mixed = try {
+        bloodaudio.buffer.concat([c, d])?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.IncompatibleSpec { .. } => 1u64
+        e => fail e
+    }
+    assert mixed == 1u64
+    let none: Vec<bloodaudio.AudioBuffer> = []
+    let empty = try {
+        bloodaudio.buffer.concat(none)?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 2u64
+        e => fail e
+    }
+    assert empty == 2u64
+}
+
+test "pad adds exact zeros and reverse flips frames" {
+    let spec = bloodaudio.AudioSpec.new(8000u32, 2u16)?
+    let samples: Vec<f32> = [1.0f32, -1.0f32, 2.0f32, -2.0f32]
+    let audio = bloodaudio.AudioBuffer.from_interleaved(spec, samples.clone())?
+    let padded = bloodaudio.buffer.pad(audio, 1u64, 2u64)?
+    assert padded.frames() == 5u64
+    assert padded.sample(0, 0)? == 0.0f32
+    assert padded.sample(0, 1)? == 0.0f32
+    assert padded.sample(1, 0)? == 1.0f32
+    assert padded.sample(2, 1)? == -2.0f32
+    assert padded.sample(3, 1)? == 0.0f32
+    assert padded.sample(4, 0)? == 0.0f32
+    let flipped = bloodaudio.buffer.reverse(audio)?
+    assert flipped.frames() == 2u64
+    assert flipped.sample(0, 0)? == 2.0f32
+    assert flipped.sample(0, 1)? == -2.0f32
+    assert flipped.sample(1, 0)? == 1.0f32
+    assert flipped.sample(1, 1)? == -1.0f32
+    for i in 0..audio.sample_count() {
+        assert audio.samples()[i] == samples[i]
+    }
+}

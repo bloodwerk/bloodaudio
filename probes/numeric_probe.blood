@@ -1,0 +1,48 @@
+namespace probes
+
+// Capability probe: numeric types, conversions, overflow behavior, float
+// bit-level access (needed for IEEE float WAV) and I24 sign extension.
+
+priv fn p_f32_from_f64(x: f64) -> f32 { x.to_f32() }
+priv fn p_f64_from_f32(x: f32) -> f64 { x.to_f64() }
+priv fn p_bits_f32(x: f32) -> u32 { x.to_bits() }
+priv fn p_bits_f64(x: f64) -> u64 { x.to_bits() }
+priv fn p_from_bits_f32(b: u32) -> f32 { f32.from_bits(b) }
+priv fn p_from_bits_f64(b: u64) -> f64 { f64.from_bits(b) }
+priv fn p_i32_sat(x: f64) -> i32 { x.to_i32() }
+priv fn p_u32_from_u64(x: u64) -> u32 { x.to_u32() }
+priv fn p_checked_mul(a: u64, b: u64) -> u64 { a.checked_mul(b) ?? 0u64 }
+
+priv fn p_i24_extend(v: u32) -> i32 {
+    let sh: u32 = 32 - 24
+    (v << sh).to_i32() >> sh.to_i32()
+}
+
+@overflow(wrap)
+priv fn p_wrap_mul(a: u32, b: u32) -> u32 { a * b }
+
+priv fn p_wrapping_mul(a: u32, b: u32) -> u32 { a.wrapping_mul(b) }
+
+test "float bit round trip" {
+    assert p_from_bits_f32(p_bits_f32(0.5f32)) == 0.5f32
+    assert p_from_bits_f64(p_bits_f64(1.5f64)) == 1.5f64
+}
+
+test "float to int saturates" {
+    assert p_i32_sat(1.0e300f64) == 2147483647i32
+    assert p_i32_sat(-1.0e300f64) == -2147483648i32
+    assert p_i32_sat(0.0f64 / 0.0f64) == 0i32
+}
+
+test "i24 sign extension" {
+    assert p_i24_extend(0x800000u32) == -8388608i32
+    assert p_i24_extend(0x7FFFFFu32) == 8388607i32
+    assert p_i24_extend(0xFFFFFFu32) == -1i32
+}
+
+test "checked and wrapping arithmetic" {
+    assert p_checked_mul(2u64, 3u64) == 6u64
+    assert p_checked_mul(std.u64.MAX, 2u64) == 0u64
+    assert p_wrapping_mul(4294967295u32, 2u32) == 4294967294u32
+    assert p_wrap_mul(4294967295u32, 2u32) == 4294967294u32
+}

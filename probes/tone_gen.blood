@@ -1,0 +1,17 @@
+namespace probes.tone
+
+// M1 integration gate: generates a 440 Hz sine tone and writes it as a
+// PCM16 WAV file so an independent decoder (reference/read_wav.py, Python
+// stdlib `wave`) can verify the output. Usage:
+//   blood run probes.tone.main -- OUTPUT.wav
+
+pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let path = if a.len() > 0u64 { a[0] } else { "tone.wav" }
+        let tone = bloodaudio.signal.sine(440.0f64, 2.0f64, 24000u32, 0.5f64, 0.0f64)?
+        let report = bloodaudio.wav.write(path, tone, bloodaudio.wav.WriteOptions.new())?
+        std.sys.Stdio.write_out("wrote ${report.frames} frames\n")?
+        0u8
+    }
+}

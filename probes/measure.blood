@@ -1,0 +1,50 @@
+namespace probes.measure
+
+// M4 evidence: prints measured resampler response numbers for
+// docs/numerical-contracts.md. Run: blood run probes.measure.main
+
+priv fn amplitude_at(buffer: bloodaudio.AudioBuffer, freq_hz: f64, from: u64, to: u64) -> f64 {
+    let rate = buffer.spec().sample_rate().to_f64()
+    let count = (to - from).to_f64()
+    let re = 0.0f64
+    let im = 0.0f64
+    for j in from..to {
+        let theta = 2.0f64 * std.f64.PI * freq_hz * j.to_f64() / rate
+        re += buffer.samples()[j].to_f64() * theta.cos()
+        im += buffer.samples()[j].to_f64() * theta.sin()
+    }
+    (2.0f64 / count) * (re * re + im * im).sqrt()
+}
+
+pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let opts = bloodaudio.resample.ResampleOptions.new()
+
+        let flat: Vec<f32> = Vec.filled(48000u64, 1.0f32)
+        let flat_buffer = bloodaudio.AudioBuffer.from_interleaved(bloodaudio.AudioSpec.new(48000u32, 1u16)?, move flat)?
+        let flat_out = bloodaudio.resample.resample(flat_buffer, 24000u32, opts)?
+        let worst = 0.0f64
+        for j in 64u64..flat_out.frames() - 64u64 {
+            let error = (flat_out.samples()[j].to_f64() - 1.0f64).abs()
+            if error > worst { worst = error }
+        }
+        std.sys.Stdio.write_out("constant_gain_max_interior_error ${worst}\n")?
+
+        let tone1k = bloodaudio.signal.sine(1000.0f64, 1.0f64, 48000u32, 0.5f64, 0.0f64)?
+        let down = bloodaudio.resample.resample(tone1k, 24000u32, opts)?
+        let amp = amplitude_at(down, 1000.0f64, 2400u64, 6240u64)
+        let db = 20.0f64 * (amp / 0.5f64).log10()
+        std.sys.Stdio.write_out("tone_1khz_48k_to_24k_amplitude_db $db\n")?
+
+        let tone18k = bloodaudio.signal.sine(18000.0f64, 1.0f64, 48000u32, 0.5f64, 0.0f64)?
+        let mixed = bloodaudio.resample.resample(tone18k, 24000u32, opts)?
+        let alias = amplitude_at(mixed, 6000.0f64, 2400u64, 6240u64)
+        let alias_db = 20.0f64 * (alias / 0.5f64).log10()
+        std.sys.Stdio.write_out("alias_18khz_48k_to_24k_at_6khz_db $alias_db\n")?
+
+        let sine_rms = bloodaudio.analysis.rms(tone1k)
+        std.sys.Stdio.write_out("sine_1khz_rms $sine_rms\n")?
+
+        0u8
+    }
+}

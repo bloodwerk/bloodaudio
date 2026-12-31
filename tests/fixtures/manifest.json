@@ -1,0 +1,114 @@
+{
+  "files": {
+    "mal_adpcm_tag.wav": {
+      "bytes": 46,
+      "must_fail": true,
+      "sha256": "976480eefac606e37bd200e46bef59dbbeffd47349eb7d5176f740b3088451cf"
+    },
+    "mal_bad_align.wav": {
+      "bytes": 48,
+      "must_fail": true,
+      "sha256": "3c2af21f4503d2f72b68c865d2c8efcc0bf4e60b994cd8de3f921105c3656fe4"
+    },
+    "mal_bad_block_align.wav": {
+      "bytes": 46,
+      "must_fail": true,
+      "sha256": "9f45ea4eb5e2c17d30b367d954d25ff485f92c89427d2a77dcb4759d29e7a008"
+    },
+    "mal_duplicate_fmt.wav": {
+      "bytes": 70,
+      "must_fail": true,
+      "sha256": "772c1f6df02f33a981eb7fb7234522a9956c5a7c12fec692e75d30002e6384ef"
+    },
+    "mal_extensible_tag.wav": {
+      "bytes": 46,
+      "must_fail": true,
+      "sha256": "707d11c91d21b331d4117992caa00323f4294f3239e2e28aec2c0e90fd657864"
+    },
+    "mal_nonfinite_f32.wav": {
+      "bytes": 48,
+      "must_fail": true,
+      "sha256": "4685bb21b571baa0b58431a5b6eca0ce980fa3be6bea65b3ee1f9651b6ecbb12"
+    },
+    "mal_truncated_header.wav": {
+      "bytes": 12,
+      "must_fail": true,
+      "sha256": "ba8116316e9d7a94b8194d55d068530eba7f9a3de92c522b6b87d6992e7c58bc"
+    },
+    "mal_truncated_payload.wav": {
+      "bytes": 47,
+      "must_fail": true,
+      "sha256": "acb0a6fb2a43e6e4c2d2bc2efe1d28c323c5b7195da4a3e894289ad88ba388f7"
+    },
+    "odd_u8.wav": {
+      "bytes": 48,
+      "channels": 1,
+      "frames": 3,
+      "sample_rate": 8000,
+      "sha256": "466541918725a9d65e498a431b6cbea6bec4bac164adfa80d487db5fcf5fc553",
+      "tolerance": 0.01171875
+    },
+    "ramp_f32.wav": {
+      "bytes": 456,
+      "channels": 1,
+      "frames": 100,
+      "sample_rate": 8000,
+      "sha256": "a291cd075b19e0af882d877206005c74a278ca04a2a8a2bdacb781e15cd33596",
+      "tolerance": 0.0
+    },
+    "ramp_f64.wav": {
+      "bytes": 856,
+      "channels": 1,
+      "frames": 100,
+      "sample_rate": 8000,
+      "sha256": "6fb402f909885685180b3d7e66e1af649fd899f9241aeb26d8a923a451af98d6",
+      "tolerance": 0.0
+    },
+    "ramp_i16.wav": {
+      "bytes": 244,
+      "channels": 1,
+      "frames": 100,
+      "sample_rate": 8000,
+      "sha256": "dc3a67e837f6130649618dc7a201156e1c6e6694dd74fdbe00437d34be193d83",
+      "tolerance": 4.57763671875e-05
+    },
+    "ramp_i24.wav": {
+      "bytes": 344,
+      "channels": 1,
+      "frames": 100,
+      "sample_rate": 8000,
+      "sha256": "932332197cdd4f7714e57ef7cb3e824a556b42e6dbc10a2ac900b4c7e19042fc",
+      "tolerance": 1.7881393432617188e-07
+    },
+    "ramp_i32.wav": {
+      "bytes": 444,
+      "channels": 1,
+      "frames": 100,
+      "sample_rate": 8000,
+      "sha256": "383c0338ad3b466dca01068afaeb871adf6e84d1cdbfcd4ef916dd93aa661112",
+      "tolerance": 6.984919309616089e-10
+    },
+    "ramp_u8.wav": {
+      "bytes": 144,
+      "channels": 1,
+      "frames": 100,
+      "sample_rate": 8000,
+      "sha256": "4f81e3235c6467559179ff51682f66d89222e47eb7bf354f447ca654eabecd1c",
+      "tolerance": 0.01171875
+    },
+    "silence_stereo.wav": {
+      "bytes": 76,
+      "channels": 2,
+      "frames": 8,
+      "sample_rate": 8000,
+      "sha256": "cad1a3bc7792af4b71d6ba88abe758ea237134b98981ce369cf104a54f7fe1b7",
+      "tolerance": 0.0
+    }
+  },
+  "provenance": {
+    "command": "python3 reference/generate_fixtures.py",
+    "generator": "reference/generate_fixtures.py",
+    "note": "synthetic data only; no copyrighted recordings",
+    "quantization": "value * 2^(bits-1), ties away from zero, saturating, U8 +128 bias"
+  }
+}

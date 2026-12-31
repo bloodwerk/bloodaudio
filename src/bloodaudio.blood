@@ -1,0 +1,29 @@
+namespace bloodaudio
+
+// Public root of the bloodaudio library (brief sections 4 and 13). Core
+// types (AudioSpec, AudioBuffer, FrameRange, SampleFormat, AudioError) live
+// in this namespace; module namespaces carry the operations:
+// bloodaudio.pcm, bloodaudio.signal, bloodaudio.buffer, bloodaudio.channels,
+// bloodaudio.gain, bloodaudio.analysis, bloodaudio.resample, bloodaudio.mix,
+// bloodaudio.wav. There are no import statements in Blood: consumers use
+// these full dotted paths.
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Reads a WAV file from `path` (convenience over `bloodaudio.wav.read`
+/// with default limits).
+pub fn bloodaudio.read(path: str) -> AudioBuffer needs { std.sys.Fs } fails { AudioError } {
+    bloodaudio.wav.read(path, bloodaudio.wav.ReadOptions.new())?
+}
+
+/// Writes `buffer` to `path` as a WAV file (convenience over
+/// `bloodaudio.wav.write`).
+pub fn bloodaudio.write(path: str, buffer: AudioBuffer, options: bloodaudio.wav.WriteOptions) -> bloodaudio.wav.WriteReport needs { std.sys.Fs } fails { AudioError } {
+    bloodaudio.wav.write(path, buffer, options)?
+}
+
+test "root module loads" {
+    assert version() == "0.1.0"
+}

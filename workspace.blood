@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "probes", "cli", "examples", "tests/consumer", "tests/conformance-pkg", "benchmarks"]
+    toolchain: "0.0.28"
+}

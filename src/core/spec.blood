@@ -1,0 +1,49 @@
+namespace bloodaudio
+
+/// Validated audio specification: positive sample rate, positive channel
+/// count. `Copy` value with private fields; construct via `AudioSpec.new`.
+@derive(Copy, Eq)
+pub struct AudioSpec {
+    priv sample_rate: u32
+    priv channels: u16
+}
+
+pub fn bloodaudio.AudioSpec.new(sample_rate: u32, channels: u16) -> AudioSpec fails { AudioError } {
+    if sample_rate == 0u32 {
+        fail .InvalidSampleRate { rate: sample_rate.to_u64() }
+    }
+    if channels == 0u16 {
+        fail .InvalidChannelCount { channels: channels.to_u64() }
+    }
+    AudioSpec { sample_rate, channels }
+}
+
+pub fn bloodaudio.AudioSpec.sample_rate(s: AudioSpec) -> u32 {
+    s.sample_rate
+}
+
+pub fn bloodaudio.AudioSpec.channels(s: AudioSpec) -> u16 {
+    s.channels
+}
+
+test "spec validation" {
+    let s = AudioSpec.new(24000u32, 2u16)?
+    assert s.sample_rate() == 24000u32
+    assert s.channels() == 2u16
+    let bad_rate = try {
+        let made = AudioSpec.new(0u32, 1u16)?
+        made.sample_rate().to_u64() + 1000u64
+    } catch {
+        AudioError.InvalidSampleRate { rate } => rate
+        e => fail e
+    }
+    assert bad_rate == 0u64
+    let bad_channels = try {
+        let made = AudioSpec.new(48000u32, 0u16)?
+        made.channels().to_u64() + 1000u64
+    } catch {
+        AudioError.InvalidChannelCount { channels } => channels
+        e => fail e
+    }
+    assert bad_channels == 0u64
+}

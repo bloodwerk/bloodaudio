@@ -1,0 +1,28 @@
+namespace probes
+
+// Capability probe: reading affine (non-Copy) Vec elements without copying:
+// get_view borrows, method calls take read borrows.
+
+priv struct Heavy {
+    priv data: Vec<f32>
+}
+
+priv fn Heavy.new(n: u64) -> Heavy {
+    Heavy { data: Vec.filled(n, 1.0f32) }
+}
+
+priv fn Heavy.len(h: Heavy) -> u64 {
+    h.data.len()
+}
+
+test "affine element access borrows" {
+    let v: Vec<Heavy> = [Heavy.new(3u64), Heavy.new(5u64)]
+    let .Some(first) = v.get_view(0u64) else { assert false }
+    assert first.len() == 3u64
+    let total = 0u64
+    for h in v {
+        total += h.len()
+    }
+    assert total == 8u64
+    assert v.len() == 2u64
+}

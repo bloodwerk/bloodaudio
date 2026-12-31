@@ -1,0 +1,361 @@
+namespace bloodaudio.cli
+
+// The bloodaudio command line (brief section 13). Thin consumer of the
+// public bloodaudio library. Argument parsing, --help, --version and usage
+// errors (exit 2) come from the standard `cli` framework; processing
+// failures print an actionable message on stderr and exit 1; success exits
+// 0. stdout carries only machine-readable JSON, never progress text.
+
+/// audio file toolbox: read, write, generate, convert and analyze WAV audio.
+@derive(cli.Command)
+@cli.Command(name: "bloodaudio", version: "0.1.0")
+pub enum Args {
+    /// Show WAV file metadata.
+    Info {
+        /// Input WAV file.
+        @cli.Command(positional: true) input: str
+        /// Print machine-readable JSON instead of text.
+        json: bool
+    }
+    /// Generate a signal and write it as a WAV file.
+    Generate {
+        /// Waveform kind: sine.
+        @cli.Command(positional: true) wave: str
+        /// Frequency in Hz (0 < f < Nyquist).
+        frequency: f64
+        /// Duration in seconds.
+        duration: f64
+        /// Output sample rate.
+        sample_rate: u32
+        /// Amplitude (default 1.0).
+        amplitude: Option<f64>
+        /// Phase in radians (default 0.0).
+        phase: Option<f64>
+        /// Output path.
+        output: str
+        /// Overwrite an existing output file.
+        force: bool
+    }
+    /// Convert a WAV file: decode, channel conversion, resample, encode.
+    Convert {
+        /// Input WAV file.
+        @cli.Command(positional: true) input: str
+        /// Target sample rate (no resampling when omitted).
+        sample_rate: Option<u32>
+        /// Target channel count, 1 or 2 (no conversion when omitted).
+        channels: Option<u16>
+        /// Output sample format: pcm8, pcm16, pcm24, pcm32, float32, float64 (default pcm16).
+        format: Option<str>
+        /// Output path.
+        output: str
+        /// Overwrite an existing output file.
+        force: bool
+    }
+    /// Report level metrics for a WAV file.
+    Analyze {
+        /// Input WAV file.
+        @cli.Command(positional: true) input: str
+        /// Print machine-readable JSON instead of text.
+        json: bool
+    }
+    /// Apply gain in dB and write a WAV file.
+    Gain {
+        /// Input WAV file.
+        @cli.Command(positional: true) input: str
+        /// Gain in dB.
+        db: f64
+        /// Output path.
+        output: str
+        /// Overwrite an existing output file.
+        force: bool
+    }
+    /// Concatenate WAV files with identical specs.
+    Concat {
+        /// Input WAV files, in order.
+        @cli.Command(positional: true) inputs: Vec<str>
+        /// Output path.
+        output: str
+        /// Overwrite an existing output file.
+        force: bool
+    }
+}
+
+priv struct CommandResult {
+    code: u8
+    stdout: str
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        cli.run<Args>(|parsed| body(move parsed)?)
+    }
+}
+
+priv fn body(move parsed: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let result = try {
+        execute(move parsed)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodaudio: ${e.message()}")
+            CommandResult { code: 1u8, stdout: "" }
+        }
+    }
+    if result.stdout.len() > 0u64 {
+        std.sys.Stdio.write_out(result.stdout)?
+    }
+    result.code
+}
+
+priv fn execute(move parsed: Args) -> CommandResult needs { std.sys.Fs, std.sys.Stdio } fails { bloodaudio.AudioError } {
+    match move parsed {
+        Args.Info { input, json } => info(input, json)?
+        Args.Generate { wave, frequency, duration, sample_rate, amplitude, phase, output, force } =>
+            generate(wave, frequency, duration, sample_rate, amplitude ?? 1.0f64, phase ?? 0.0f64, output, force)?
+        Args.Convert { input, sample_rate, channels, format, output, force } =>
+            convert(input, sample_rate, channels, format, output, force)?
+        Args.Analyze { input, json } => analyze(input, json)?
+        Args.Gain { input, db, output, force } => gain(input, db, output, force)?
+        Args.Concat { inputs, output, force } => concat(inputs, output, force)?
+    }
+}
+
+priv fn info(input: str, json: bool) -> CommandResult needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    let buffer = bloodaudio.wav.read(input, bloodaudio.wav.ReadOptions.new())?
+    let rate = buffer.spec().sample_rate()
+    let channels = buffer.spec().channels()
+    let frames = buffer.frames()
+    if json {
+        let parts: Vec<str> = [
+            "{\"sample_rate\":", std.text.show(rate),
+            ",\"channels\":", std.text.show(channels),
+            ",\"frames\":", std.text.show(frames),
+            ",\"duration_seconds\":", std.text.show(buffer.duration_seconds()),
+            "}"
+        ]
+        CommandResult { code: 0u8, stdout: "${std.text.join(parts, "")}\n" }
+    } else {
+        let parts: Vec<str> = [
+            "sample_rate: ", std.text.show(rate), "\n"
+            "channels: ", std.text.show(channels), "\n"
+            "frames: ", std.text.show(frames), "\n"
+            "duration_seconds: ", std.text.show(buffer.duration_seconds()), "\n"
+        ]
+        CommandResult { code: 0u8, stdout: std.text.join(parts, "") }
+    }
+}
+
+priv fn analyze(input: str, json: bool) -> CommandResult needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    let buffer = bloodaudio.wav.read(input, bloodaudio.wav.ReadOptions.new())?
+    let peak = bloodaudio.analysis.peak(buffer)
+    let peak_dbfs = bloodaudio.analysis.peak_dbfs(buffer)
+    let rms = bloodaudio.analysis.rms(buffer)
+    let energy = bloodaudio.analysis.energy(buffer)
+    let mono_only = buffer.spec().channels() == 1u16
+    let zcr = if mono_only {
+        bloodaudio.analysis.zero_crossing_rate(buffer)?
+    } else {
+        0.0f64
+    }
+    if json {
+        let head: Vec<str> = [
+            "{\"sample_rate\":", std.text.show(buffer.spec().sample_rate()),
+            ",\"channels\":", std.text.show(buffer.spec().channels()),
+            ",\"frames\":", std.text.show(buffer.frames()),
+            ",\"duration_seconds\":", std.text.show(buffer.duration_seconds()),
+            ",\"peak\":", std.text.show(peak),
+            ",\"peak_dbfs\":", if peak_dbfs.is_infinite() { "null" } else { std.text.show(peak_dbfs) },
+            ",\"rms\":", std.text.show(rms),
+            ",\"energy\":", std.text.show(energy)
+        ]
+        let tail = if mono_only {
+            ",\"zero_crossing_rate\":${std.text.show(zcr)}"
+        } else {
+            ""
+        }
+        CommandResult { code: 0u8, stdout: "${std.text.join(head, "")}${tail}}\n" }
+    } else {
+        let lines: Vec<str> = [
+            "sample_rate: ", std.text.show(buffer.spec().sample_rate()), "\n"
+            "channels: ", std.text.show(buffer.spec().channels()), "\n"
+            "frames: ", std.text.show(buffer.frames()), "\n"
+            "duration_seconds: ", std.text.show(buffer.duration_seconds()), "\n"
+            "peak: ", std.text.show(peak), "\n"
+            "peak_dbfs: ", if peak_dbfs.is_infinite() { "null" } else { std.text.show(peak_dbfs) }, "\n"
+            "rms: ", std.text.show(rms), "\n"
+            "energy: ", std.text.show(energy), "\n"
+            "zero_crossing_rate: ", if mono_only { std.text.show(zcr) } else { "null" }, "\n"
+        ]
+        CommandResult { code: 0u8, stdout: std.text.join(lines, "") }
+    }
+}
+
+priv fn generate(wave: str, frequency: f64, duration: f64, sample_rate: u32, amplitude: f64, phase: f64, output: str, force: bool) -> CommandResult needs { std.sys.Fs, std.sys.Stdio } fails { bloodaudio.AudioError } {
+    if !(wave == "sine") {
+        std.sys.Stdio.eprintln("bloodaudio: unsupported waveform '$wave' (supported: sine)")
+        return CommandResult { code: 2u8, stdout: "" }
+    }
+    guard_output(output, force, "")?
+    let tone = bloodaudio.signal.sine(frequency, duration, sample_rate, amplitude, phase)?
+    let report = bloodaudio.wav.write(output, tone, bloodaudio.wav.WriteOptions.new())?
+    CommandResult { code: 0u8, stdout: report_json(report.frames, report.saturated) }
+}
+
+priv fn convert(input: str, sample_rate: Option<u32>, channels: Option<u16>, format: Option<str>, output: str, force: bool) -> CommandResult needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    guard_output(output, force, input)?
+    let decoded = bloodaudio.wav.read(input, bloodaudio.wav.ReadOptions.new())?
+    // Order: decode, explicit channel conversion, explicit resample, encode.
+    let converted = convert_channels(decoded, channels)?
+    let converted = match sample_rate {
+        .Some(rate) => bloodaudio.resample.resample(converted, rate, bloodaudio.resample.ResampleOptions.new())?
+        .None => converted
+    }
+    let sample_format = match format {
+        .Some(name) => parse_format(name)?
+        .None => bloodaudio.SampleFormat.I16
+    }
+    let options = bloodaudio.wav.WriteOptions {
+        format: sample_format
+        clip: bloodaudio.pcm.ClipPolicy.Saturate
+    }
+    let report = bloodaudio.wav.write(output, converted, options)?
+    CommandResult { code: 0u8, stdout: report_json(report.frames, report.saturated) }
+}
+
+priv fn gain(input: str, db: f64, output: str, force: bool) -> CommandResult needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    guard_output(output, force, input)?
+    let decoded = bloodaudio.wav.read(input, bloodaudio.wav.ReadOptions.new())?
+    let louder = bloodaudio.gain.apply_db(decoded, db)?
+    let report = bloodaudio.wav.write(output, louder, bloodaudio.wav.WriteOptions.new())?
+    CommandResult { code: 0u8, stdout: report_json(report.frames, report.saturated) }
+}
+
+priv fn concat(inputs: Vec<str>, output: str, force: bool) -> CommandResult needs { std.sys.Fs, std.sys.Stdio } fails { bloodaudio.AudioError } {
+    if inputs.len() < 2u64 {
+        std.sys.Stdio.eprintln("bloodaudio: concat needs at least two inputs")
+        return CommandResult { code: 2u8, stdout: "" }
+    }
+    for input in inputs {
+        if same_path(input, output) {
+            std.sys.Stdio.eprintln("bloodaudio: input and output are the same path: $output")
+            return CommandResult { code: 1u8, stdout: "" }
+        }
+    }
+    let exists = try {
+        std.sys.Fs.exists(output)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError { detail: "cannot inspect $output" }
+    }
+    if exists && !force {
+        std.sys.Stdio.eprintln("bloodaudio: refusing to overwrite existing file: $output")
+        return CommandResult { code: 1u8, stdout: "" }
+    }
+    let buffers: Vec<bloodaudio.AudioBuffer> = Vec.new()
+    for input in inputs {
+        buffers.push(bloodaudio.wav.read(input, bloodaudio.wav.ReadOptions.new())?)
+    }
+    let joined = bloodaudio.buffer.concat(buffers)?
+    let report = bloodaudio.wav.write(output, joined, bloodaudio.wav.WriteOptions.new())?
+    CommandResult { code: 0u8, stdout: report_json(report.frames, report.saturated) }
+}
+
+priv fn convert_channels(buffer: bloodaudio.AudioBuffer, channels: Option<u16>) -> bloodaudio.AudioBuffer fails { bloodaudio.AudioError } {
+    match channels {
+        .Some(count) => {
+            if count == 1u16 {
+                if buffer.spec().channels() == 1u16 {
+                    buffer
+                } else {
+                    bloodaudio.channels.to_mono(buffer)?
+                }
+            } else if count == 2u16 {
+                if buffer.spec().channels() == 1u16 {
+                    bloodaudio.channels.mono_to_stereo(buffer)?
+                } else {
+                    buffer
+                }
+            } else {
+                fail .UnsupportedOperation { detail: "channel conversion supports 1 or 2 channels, got $count" }
+            }
+        }
+        .None => buffer
+    }
+}
+
+priv fn parse_format(name: str) -> bloodaudio.SampleFormat fails { bloodaudio.AudioError } {
+    if name == "pcm8" {
+        return bloodaudio.SampleFormat.U8
+    }
+    if name == "pcm16" {
+        return bloodaudio.SampleFormat.I16
+    }
+    if name == "pcm24" {
+        return bloodaudio.SampleFormat.I24
+    }
+    if name == "pcm32" {
+        return bloodaudio.SampleFormat.I32
+    }
+    if name == "float32" {
+        return bloodaudio.SampleFormat.F32
+    }
+    if name == "float64" {
+        return bloodaudio.SampleFormat.F64
+    }
+    fail .InvalidParameter { name: "format", detail: "unknown sample format '$name' (pcm8, pcm16, pcm24, pcm32, float32, float64)" }
+}
+
+priv fn guard_output(output: str, force: bool, input: str) needs { std.sys.Fs } fails { bloodaudio.AudioError } {
+    if input.len() > 0u64 && same_path(input, output) {
+        fail .InvalidParameter { name: "output", detail: "input and output are the same path: $output" }
+    }
+    let exists = try {
+        std.sys.Fs.exists(output)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError { detail: "cannot inspect $output" }
+    }
+    if exists && !force {
+        fail .InvalidParameter { name: "output", detail: "refusing to overwrite existing file (use --force): $output" }
+    }
+}
+
+priv fn same_path(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    std.path.normalize(a) == std.path.normalize(b)
+}
+
+priv fn report_json(frames: u64, saturated: u64) -> str {
+    let parts: Vec<str> = [
+        "{\"frames\":", std.text.show(frames),
+        ",\"saturated\":", std.text.show(saturated),
+        "}"
+    ]
+    "${std.text.join(parts, "")}\n"
+}
+
+test "format names map to sample formats" {
+    assert parse_format("pcm8")? == bloodaudio.SampleFormat.U8
+    assert parse_format("pcm16")? == bloodaudio.SampleFormat.I16
+    assert parse_format("pcm24")? == bloodaudio.SampleFormat.I24
+    assert parse_format("pcm32")? == bloodaudio.SampleFormat.I32
+    assert parse_format("float32")? == bloodaudio.SampleFormat.F32
+    assert parse_format("float64")? == bloodaudio.SampleFormat.F64
+    let bad = try {
+        parse_format("pcm12")?
+        1000u64
+    } catch {
+        bloodaudio.AudioError.InvalidParameter { .. } => 1u64
+        e => fail e
+    }
+    assert bad == 1u64
+}
+
+test "report json is strict json" {
+    let report = report_json(48000u64, 3u64)
+    let bytes = std.bytes.of_str(report)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let frames = cursor.field("frames")?.as_u64()?
+    assert frames == 48000u64
+    let saturated = cursor.field("saturated")?.as_u64()?
+    assert saturated == 3u64
+}

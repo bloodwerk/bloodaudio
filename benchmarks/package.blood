@@ -1,0 +1,6 @@
+Package {
+    name: "bloodaudio.bench"
+    version: "0.1.0"
+    entry: "bloodaudio.bench.main"
+    deps: [Dep { name: "bloodaudio" }]
+}

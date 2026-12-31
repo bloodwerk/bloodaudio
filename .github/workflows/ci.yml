@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      # buildBloodPackage runs `blood check` and `blood test` (native tests)
+      # offline before building the CLI binary.
+      - name: Build CLI and run native tests
+        run: nix build
+
+      # Package check (check + test + build), CLI contract tests executing
+      # the built binary, and fixture-consistency verification, all in the
+      # Nix sandbox without network access.
+      - name: Flake checks
+        run: nix flake check
+
+      - name: CLI smoke of the built binary
+        run: |
+          ./result/bin/bloodaudio --help
+          ./result/bin/bloodaudio --version
+          ./result/bin/bloodaudio generate sine --frequency 440 --duration 1 --sample-rate 24000 --output tone.wav
+          ./result/bin/bloodaudio info tone.wav --json
+          ./result/bin/bloodaudio analyze tone.wav --json

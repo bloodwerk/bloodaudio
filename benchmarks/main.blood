@@ -1,0 +1,114 @@
+namespace bloodaudio.bench
+
+// Benchmark harness (brief section 16): wall time and throughput for PCM
+// conversion, WAV I/O, gain, mixing and resampling on synthetic mono/stereo
+// buffers of 1 s and 60 s at 48 kHz. Peak RSS is read from /proc/self/status
+// (Linux; reported as 0 where unavailable). Build/run in release mode for
+// meaningful numbers: blood run --release bloodaudio.bench.main
+
+priv fn now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+priv fn peak_rss_kib() -> u64 needs { std.sys.Fs } {
+    let content: Option<str> = try {
+        Option<str>.Some(std.sys.Fs.read_text("/proc/self/status")?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None
+        std.Malformed { .. } => Option<str>.None
+    }
+    let .Some(text) = content else {
+        return 0u64
+    }
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") {
+            let parts = line.split(" ")
+            for part in parts {
+                if part.len() > 0u64 && part.byte(0) >= 48u8 && part.byte(0) <= 57u8 {
+                    return std.num.parse_u64(part) ?? 0u64
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn report(move name: str, frames: u64, channels: u64, start_ns: u64, end_ns: u64) needs { std.sys.Stdio } {
+    let wall_ns = end_ns - start_ns
+    let wall_ms = wall_ns.to_f64() / 1000000.0f64
+    let samples = frames.to_f64() * channels.to_f64()
+    let throughput = if wall_ns == 0u64 {
+        0.0f64
+    } else {
+        samples / (wall_ns.to_f64() / 1.0e9f64) / 1.0e6f64
+    }
+    let parts: Vec<str> = [
+        "case=", name
+        " frames=", std.text.show(frames)
+        " channels=", std.text.show(channels)
+        " wall_ms=", std.text.show(wall_ms)
+        " msamples_per_s=", std.text.show(throughput)
+    ]
+    std.sys.Stdio.eprintln(std.text.join(parts, ""))
+}
+
+pub fn main() -> u8 fails { bloodaudio.AudioError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let lengths: Vec<u64> = [48000u64, 2880000u64]
+        for s in 0..lengths.len() {
+            let frames = lengths[s]
+
+            let stereo_spec = bloodaudio.AudioSpec.new(48000u32, 2u16)?
+            let mono_spec = bloodaudio.AudioSpec.new(48000u32, 1u16)?
+
+            let stereo_samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+            let mono_samples: Vec<f32> = Vec.with_capacity(frames)
+            for n in 0..frames {
+                let x = (n.to_f64() * 0.013089969389957472f64).sin().to_f32()
+                stereo_samples.push(x)
+                stereo_samples.push(x)
+                mono_samples.push(x)
+            }
+            let stereo = bloodaudio.AudioBuffer.from_interleaved(stereo_spec, move stereo_samples)?
+            let mono = bloodaudio.AudioBuffer.from_interleaved(mono_spec, move mono_samples)?
+
+            let t0 = now_ns()
+            let encoded = bloodaudio.pcm.encode_i16(stereo.samples(), bloodaudio.pcm.ClipPolicy.Saturate)?
+            report("pcm_encode_i16", frames, 2u64, t0, now_ns())
+
+            let t1 = now_ns()
+            let decoded = bloodaudio.pcm.decode_i16(encoded.data.view_of())?
+            report("pcm_decode_i16", frames, 2u64, t1, now_ns())
+            let _ = decoded.len()
+
+            {
+                let dir = std.r#test.TempDir.with_prefix("bloodaudio-bench")?
+                defer dir.close_quiet()
+                let path = std.path.join(dir.path(), "bench.wav")
+                let t2 = now_ns()
+                let written = bloodaudio.wav.write(path, stereo, bloodaudio.wav.WriteOptions.new())?
+                report("wav_write_pcm16", frames, 2u64, t2, now_ns())
+                let t3 = now_ns()
+                let read_back = bloodaudio.wav.read(path, bloodaudio.wav.ReadOptions.new())?
+                report("wav_read_pcm16", frames, 2u64, t3, now_ns())
+                let _ = written.frames
+                let _ = read_back.frames()
+
+                let t4 = now_ns()
+                let louder = bloodaudio.gain.apply(stereo, 0.7071067811865476f64)?
+                report("gain_apply", frames, 2u64, t4, now_ns())
+                let t5 = now_ns()
+                let summed = bloodaudio.mix.sum([stereo.clone(), louder])?
+                report("mix_sum_2", frames, 2u64, t5, now_ns())
+                let t6 = now_ns()
+                let half = bloodaudio.resample.resample(mono, 24000u32, bloodaudio.resample.ResampleOptions.new())?
+                report("resample_48k_to_24k", frames, 1u64, t6, now_ns())
+                let _ = summed.frames()
+                let _ = half.frames()
+            }
+        }
+        let rss = peak_rss_kib()
+        std.sys.Stdio.eprintln("peak_rss_kib=${rss}")
+        0u8
+    }
+}
